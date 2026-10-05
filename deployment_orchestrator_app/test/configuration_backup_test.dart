@@ -27,6 +27,18 @@ void main() {
   }
 
   test(
+    'custom target folders do not require a network reachability check',
+    () async {
+      final service = ConfigurationBackupService(
+        projectRoot: workspace.path,
+        targetFolderResolver: (_) => target.path,
+      );
+
+      expect(await service.canReachTarget('PC-TEST'), isTrue);
+    },
+  );
+
+  test(
     'backs up all configuration files and records the latest version',
     () async {
       await writeTarget('one');

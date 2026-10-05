@@ -422,6 +422,100 @@ bool shouldShowMissingAvConfigurationHelp(
 
 enum MonitoringExportFormat { csv, pdf }
 
+enum TargetOperationIssueSeverity { warning, error }
+
+class TargetOperationIssue {
+  const TargetOperationIssue({
+    required this.pc,
+    required this.severity,
+    required this.message,
+  });
+
+  final String pc;
+  final TargetOperationIssueSeverity severity;
+  final String message;
+}
+
+class TargetOperationIssueGroup {
+  const TargetOperationIssueGroup({
+    required this.severity,
+    required this.message,
+    required this.pcs,
+  });
+
+  final TargetOperationIssueSeverity severity;
+  final String message;
+  final List<String> pcs;
+}
+
+List<TargetOperationIssueGroup> groupTargetOperationIssues(
+  Iterable<TargetOperationIssue> issues,
+) {
+  final grouped =
+      <
+        ({TargetOperationIssueSeverity severity, String message}),
+        List<String>
+      >{};
+  for (final issue in issues) {
+    final key = (severity: issue.severity, message: issue.message.trim());
+    grouped.putIfAbsent(key, () => <String>[]).add(issue.pc);
+  }
+
+  final result = grouped.entries.map((entry) {
+    final pcs = entry.value.toSet().toList()
+      ..sort(
+        (left, right) => left.toLowerCase().compareTo(right.toLowerCase()),
+      );
+    return TargetOperationIssueGroup(
+      severity: entry.key.severity,
+      message: entry.key.message,
+      pcs: pcs,
+    );
+  }).toList();
+  result.sort((left, right) {
+    final severityComparison = right.severity.index.compareTo(
+      left.severity.index,
+    );
+    if (severityComparison != 0) return severityComparison;
+    final countComparison = right.pcs.length.compareTo(left.pcs.length);
+    if (countComparison != 0) return countComparison;
+    return left.message.toLowerCase().compareTo(right.message.toLowerCase());
+  });
+  return result;
+}
+
+String normalizeTargetOperationIssue(String pc, Object issue) {
+  final message = issue.toString().trim();
+  if (message.isEmpty) return 'An unknown error occurred.';
+  final targetPattern = RegExp(
+    '(^|[^A-Za-z0-9_.-])${RegExp.escape(pc)}(?=[^A-Za-z0-9_.-]|\$)',
+    caseSensitive: false,
+  );
+  return message.replaceAllMapped(
+    targetPattern,
+    (match) => '${match.group(1)}<target>',
+  );
+}
+
+bool shouldOfferBatchRestoreModes({
+  required int selectedTargetCount,
+  required int localConfigurationTargetCount,
+  required bool onlyMissing,
+}) =>
+    !onlyMissing &&
+    selectedTargetCount > 1 &&
+    localConfigurationTargetCount > 1;
+
+class _RestorePreparation {
+  const _RestorePreparation({
+    required this.versions,
+    required this.targetState,
+  });
+
+  final List<BackupVersion> versions;
+  final TargetConfigurationState targetState;
+}
+
 class DeploymentIntent {
   const DeploymentIntent({
     required this.recordedAt,
@@ -938,6 +1032,12 @@ class _DeploymentPageState extends State<DeploymentPage> {
   String _backupStatus = 'Ready';
   String _restoreStatus = 'Ready';
   String _lastActionStatus = 'Ready';
+  int _backupProgressCompleted = 0;
+  int _backupProgressTotal = 0;
+  int _restoreProgressCompleted = 0;
+  int _restoreProgressTotal = 0;
+  String _configurationProgressVerb = 'processed';
+  bool _configurationStopRequested = false;
   List<String> _monitorTargets = const [];
   Set<String> _monitorCompletedTargets = const {};
   List<MonitoringPcResult> _monitorResults = const [];
@@ -1395,9 +1495,37 @@ class _DeploymentPageState extends State<DeploymentPage> {
     return _loadValidatedTargets();
   }
 
+  Future<void> _runConfigurationWorkers(
+    List<String> targets,
+    int maxWorkers,
+    Future<void> Function(String pc) operation,
+  ) async {
+    var next = 0;
+
+    Future<void> worker() async {
+      while (!_configurationStopRequested) {
+        final index = next++;
+        if (index >= targets.length) return;
+        await operation(targets[index]);
+      }
+    }
+
+    final workerCount = maxWorkers < targets.length
+        ? maxWorkers
+        : targets.length;
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+  }
+
   Future<void> _startBackup({List<String>? targetsOverride}) async {
     if (_controlsLocked) {
       _showActionNeededMessage('Wait for the current operation to finish.');
+      return;
+    }
+    final workers = int.tryParse(_workersController.text.trim());
+    if (workers == null || workers < 1) {
+      _showActionNeededMessage(
+        'Maximum workers must be a whole number of at least 1.',
+      );
       return;
     }
     final targets = targetsOverride ?? await _selectedOperationTargets();
@@ -1408,11 +1536,73 @@ class _DeploymentPageState extends State<DeploymentPage> {
     }
     final root = _backupFolderController.text.trim();
     final repository = const ConfigurationBackupRepository();
-    final existing = <String>[];
-    for (final pc in targets) {
-      if (await repository.hasBackup(root, pc)) existing.add(pc);
-    }
+    final service = ConfigurationBackupService(
+      projectRoot: _projectRootController.text.trim(),
+      historyRoot: _deploymentHistoryRoot,
+    );
+    final existingSet = <String>{};
+    final issues = <TargetOperationIssue>[];
+    final unavailablePcs = <String>{};
+    var checked = 0;
+    setState(() {
+      _isBackingUp = true;
+      _configurationStopRequested = false;
+      _configurationProgressVerb = 'checked';
+      _backupProgressCompleted = 0;
+      _backupProgressTotal = targets.length;
+      _backupStatus = 'Checking ${targets.length} target(s)…';
+      _lastActionStatus = 'Backup: $_backupStatus';
+    });
+
+    await _runConfigurationWorkers(targets, workers, (pc) async {
+      try {
+        if (!await service.canReachTarget(pc)) {
+          issues.add(
+            TargetOperationIssue(
+              pc: pc,
+              severity: TargetOperationIssueSeverity.error,
+              message: 'Target is offline or SMB is unavailable.',
+            ),
+          );
+          unavailablePcs.add(pc.toLowerCase());
+        } else if (await repository.hasBackup(root, pc)) {
+          existingSet.add(pc.toLowerCase());
+        }
+      } on Object catch (error) {
+        issues.add(
+          TargetOperationIssue(
+            pc: pc,
+            severity: TargetOperationIssueSeverity.error,
+            message: normalizeTargetOperationIssue(pc, error),
+          ),
+        );
+        unavailablePcs.add(pc.toLowerCase());
+      }
+      checked++;
+      if (mounted) {
+        setState(() {
+          _backupProgressCompleted = checked;
+          if (!_configurationStopRequested) {
+            _backupStatus = 'Checking targets… $checked of ${targets.length}';
+            _lastActionStatus = 'Backup: $_backupStatus';
+          }
+        });
+      }
+    });
     if (!mounted) return;
+    if (_configurationStopRequested) {
+      setState(() {
+        _isBackingUp = false;
+        _backupStatus =
+            'Backup stopped · $checked of ${targets.length} checked';
+        _lastActionStatus = 'Backup: $_backupStatus';
+      });
+      return;
+    }
+
+    final existing = targets
+        .where((pc) => existingSet.contains(pc.toLowerCase()))
+        .toList();
 
     var policy = BackupConflictPolicy.overwriteAll;
     if (existing.isNotEmpty) {
@@ -1456,60 +1646,124 @@ class _DeploymentPageState extends State<DeploymentPage> {
           ],
         ),
       );
-      if (selected == null || !mounted) return;
+      if (selected == null || !mounted) {
+        if (mounted) {
+          setState(() {
+            _isBackingUp = false;
+            _backupStatus = 'Backup cancelled';
+            _lastActionStatus = 'Backup: $_backupStatus';
+          });
+        }
+        return;
+      }
       policy = selected;
     }
 
     setState(() {
-      _isBackingUp = true;
+      _configurationProgressVerb = 'processed';
+      _backupProgressCompleted = unavailablePcs.length;
+      _backupProgressTotal = targets.length;
       _backupStatus = 'Backing up ${targets.length} target(s)…';
       _lastActionStatus = 'Backup: $_backupStatus';
     });
-    final service = ConfigurationBackupService(
-      projectRoot: _projectRootController.text.trim(),
-      historyRoot: _deploymentHistoryRoot,
-    );
     var saved = 0;
     var skipped = 0;
-    final failures = <String>[];
-    for (final pc in targets) {
-      final alreadyExists = existing.any(
-        (candidate) => candidate.toLowerCase() == pc.toLowerCase(),
-      );
+    var completed = unavailablePcs.length;
+    final availableTargets = targets
+        .where((pc) => !unavailablePcs.contains(pc.toLowerCase()))
+        .toList();
+    await _runConfigurationWorkers(availableTargets, workers, (pc) async {
+      final alreadyExists = existingSet.contains(pc.toLowerCase());
       if (alreadyExists && policy == BackupConflictPolicy.missingPcsOnly) {
         skipped++;
-        continue;
-      }
-      try {
-        final result = await service.backup(pc, root, overwrite: alreadyExists);
-        if (result.success && result.copiedFiles.isNotEmpty) {
-          saved++;
-        } else if (!result.success) {
-          failures.add('$pc: ${result.error}');
+      } else {
+        try {
+          final result = await service.backup(
+            pc,
+            root,
+            overwrite: alreadyExists,
+          );
+          if (result.success && result.copiedFiles.isNotEmpty) {
+            saved++;
+            final hasAudio = audioConfigurationFileNames.every(
+              result.copiedFiles.contains,
+            );
+            final hasDisplay = result.copiedFiles.contains(
+              displayConfigurationFileName,
+            );
+            if (!hasAudio || !hasDisplay) {
+              issues.add(
+                TargetOperationIssue(
+                  pc: pc,
+                  severity: TargetOperationIssueSeverity.warning,
+                  message: hasAudio
+                      ? 'Display configuration was unavailable; only audio configuration was backed up.'
+                      : 'A complete audio configuration was unavailable; only display configuration was backed up.',
+                ),
+              );
+            }
+          } else if (!result.success) {
+            issues.add(
+              TargetOperationIssue(
+                pc: pc,
+                severity: TargetOperationIssueSeverity.error,
+                message: normalizeTargetOperationIssue(pc, result.error),
+              ),
+            );
+          }
+        } on Object catch (error) {
+          issues.add(
+            TargetOperationIssue(
+              pc: pc,
+              severity: TargetOperationIssueSeverity.error,
+              message: normalizeTargetOperationIssue(pc, error),
+            ),
+          );
         }
-      } on Object catch (error) {
-        failures.add('$pc: $error');
       }
+      completed++;
       if (mounted) {
         setState(() {
-          _backupStatus =
-              'Backing up… ${saved + skipped + failures.length} of ${targets.length}';
-          _lastActionStatus = 'Backup: $_backupStatus';
+          _backupProgressCompleted = completed;
+          if (!_configurationStopRequested) {
+            _backupStatus = 'Backing up… $completed of ${targets.length}';
+            _lastActionStatus = 'Backup: $_backupStatus';
+          }
         });
       }
-    }
+    });
     if (!mounted) return;
+    final stopped = _configurationStopRequested;
+    final failureCount = issues
+        .where((issue) => issue.severity == TargetOperationIssueSeverity.error)
+        .length;
+    final warningCount = issues.length - failureCount;
     setState(() {
       _isBackingUp = false;
-      _backupStatus = failures.isEmpty
-          ? 'Backup complete · $saved saved${skipped == 0 ? '' : ', $skipped skipped'}'
-          : 'Backup finished with issues · $saved saved, ${failures.length} failed';
+      _backupStatus = stopped
+          ? 'Backup stopped · $completed of ${targets.length} processed, $saved saved'
+          : failureCount > 0
+          ? 'Backup finished with issues · $saved saved, $failureCount failed${warningCount == 0 ? '' : ', $warningCount warning${warningCount == 1 ? '' : 's'}'}'
+          : warningCount > 0
+          ? 'Backup complete with warnings · $saved saved, $warningCount warning${warningCount == 1 ? '' : 's'}'
+          : 'Backup complete · $saved saved${skipped == 0 ? '' : ', $skipped skipped'}';
       _lastActionStatus = 'Backup: $_backupStatus';
     });
-    if (failures.isEmpty) {
+    if (issues.isNotEmpty) {
+      _showGroupedTargetIssues(
+        title: stopped
+            ? 'Backup stopped with issues'
+            : failureCount > 0
+            ? 'Backup completed with issues'
+            : 'Backup completed with warnings',
+        summary:
+            '$saved of ${targets.length} target(s) backed up. '
+            '$failureCount target(s) failed and $warningCount completed with warnings.'
+            '${skipped == 0 ? '' : ' $skipped target(s) were skipped.'}',
+        issues: issues,
+      );
+    } else if (!stopped) {
       _showSuccessMessage('Backups saved to $root.');
-    } else {
-      _showErrorMessage('Some backups failed:\n\n${failures.join('\n')}');
     }
   }
 
@@ -1581,7 +1835,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
   }
 
   Future<RestoreConflictPolicy?> _chooseBatchRestoreConflictPolicy(
-    String firstPcWithConfig,
+    int localConfigurationCount,
   ) {
     return showDialog<RestoreConflictPolicy>(
       context: context,
@@ -1596,10 +1850,17 @@ class _DeploymentPageState extends State<DeploymentPage> {
         ),
         content: SizedBox(
           width: 540,
-          child: Text(
-            '$firstPcWithConfig already has local configuration files. '
-            'Choose how to handle every selected PC that already has a local configuration. '
-            'PCs without local configurations will still be restored.',
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '$localConfigurationCount selected PCs already have one or more local configuration files. '
+                'Choose one restore mode for the entire group. Both options use each PC’s latest backup.',
+              ),
+              const SizedBox(height: 12),
+              const Text(configurationHardwareRestoreWarning),
+            ],
           ),
         ),
         actions: [
@@ -1608,18 +1869,18 @@ class _DeploymentPageState extends State<DeploymentPage> {
             child: const Text('Cancel operation'),
           ),
           OutlinedButton(
-            key: const Key('restoreSkipAllExistingButton'),
+            key: const Key('restoreOnlyMissingConfigsButton'),
             onPressed: () =>
                 Navigator.of(dialogContext)
-                    .pop(RestoreConflictPolicy.skipAllExisting),
-            child: const Text('Skip all existing'),
+                    .pop(RestoreConflictPolicy.restoreOnlyMissing),
+            child: const Text('Restore only missing configs'),
           ),
           FilledButton(
-            key: const Key('restoreOverwriteAllButton'),
+            key: const Key('restoreOverwriteAllLatestButton'),
             onPressed: () =>
                 Navigator.of(dialogContext)
-                    .pop(RestoreConflictPolicy.overwriteAll),
-            child: const Text('Overwrite all'),
+                    .pop(RestoreConflictPolicy.overwriteAllWithLatest),
+            child: const Text('Overwrite all local with latest backup'),
           ),
         ],
       ),
@@ -1632,6 +1893,13 @@ class _DeploymentPageState extends State<DeploymentPage> {
     required bool useLatest,
     Map<String, Set<String>>? includedFilesByPc,
   }) async {
+    final workers = int.tryParse(_workersController.text.trim());
+    if (workers == null || workers < 1) {
+      _showActionNeededMessage(
+        'Maximum workers must be a whole number of at least 1.',
+      );
+      return;
+    }
     final root = _backupFolderController.text.trim();
     if (root.isEmpty) {
       _showActionNeededMessage('Choose a backup folder in Settings first.');
@@ -1644,6 +1912,10 @@ class _DeploymentPageState extends State<DeploymentPage> {
     );
     setState(() {
       _isRestoring = true;
+      _configurationStopRequested = false;
+      _configurationProgressVerb = 'checked';
+      _restoreProgressCompleted = 0;
+      _restoreProgressTotal = targets.length;
       _restoreStatus = 'Preparing restore for ${targets.length} target(s)…';
       _lastActionStatus = 'Restore: $_restoreStatus';
     });
@@ -1653,42 +1925,106 @@ class _DeploymentPageState extends State<DeploymentPage> {
     final failures = <String>[];
     var cancelled = false;
     RestoreConflictPolicy? batchConflictPolicy;
+    final preparations = <String, _RestorePreparation>{};
+    var checked = 0;
 
-    for (final pc in targets) {
+    await _runConfigurationWorkers(targets, workers, (pc) async {
       try {
         final versions = await repository.versions(root, pc);
         if (versions.isEmpty) {
           skippedWithoutBackups++;
+        } else if (!await service.canReachTarget(pc)) {
+          failures.add('$pc: Target is offline or SMB is unavailable.');
+        } else {
+          preparations[pc] = _RestorePreparation(
+            versions: versions,
+            targetState: await service.inspectTarget(pc),
+          );
+        }
+      } on Object catch (error) {
+        failures.add('$pc: $error');
+      }
+      checked++;
+      if (mounted) {
+        setState(() {
+          _restoreProgressCompleted = checked;
+          if (!_configurationStopRequested) {
+            _restoreStatus = 'Preparing restore… $checked of ${targets.length}';
+            _lastActionStatus = 'Restore: $_restoreStatus';
+          }
+        });
+      }
+    });
+    if (!mounted) return;
+    if (_configurationStopRequested) {
+      setState(() {
+        _isRestoring = false;
+        _restoreStatus =
+            'Restore stopped · $checked of ${targets.length} checked';
+        _lastActionStatus = 'Restore: $_restoreStatus';
+      });
+      return;
+    }
+
+    final localConfigurationCount = preparations.values
+        .where((preparation) => preparation.targetState.hasAny)
+        .length;
+    if (shouldOfferBatchRestoreModes(
+      selectedTargetCount: targets.length,
+      localConfigurationTargetCount: localConfigurationCount,
+      onlyMissing: onlyMissing,
+    )) {
+      batchConflictPolicy = await _chooseBatchRestoreConflictPolicy(
+        localConfigurationCount,
+      );
+      if (batchConflictPolicy == null) cancelled = true;
+    }
+
+    var completed = skippedWithoutBackups + failures.length;
+    final pending =
+        <
+          ({
+            String pc,
+            BackupVersion version,
+            Set<String>? includedFiles,
+            bool onlyMissing,
+          })
+        >[];
+    setState(() {
+      _configurationProgressVerb = 'processed';
+      _restoreProgressCompleted = completed;
+      _restoreStatus = 'Selecting backups to restore…';
+      _lastActionStatus = 'Restore: $_restoreStatus';
+    });
+
+    for (final pc in targets) {
+      final preparation = preparations[pc];
+      if (preparation == null) continue;
+      if (cancelled || _configurationStopRequested) break;
+      try {
+        var version = preparation.versions.first;
+        final targetState = preparation.targetState;
+        final restoreOnlyMissing =
+            onlyMissing ||
+            batchConflictPolicy == RestoreConflictPolicy.restoreOnlyMissing;
+        if (restoreOnlyMissing && targetState.hasAll) {
+          skippedExisting++;
+          completed++;
+          if (mounted) {
+            setState(() {
+              _restoreProgressCompleted = completed;
+              _restoreStatus = 'Restoring… $completed of ${targets.length}';
+              _lastActionStatus = 'Restore: $_restoreStatus';
+            });
+          }
           continue;
         }
-        var version = versions.first;
-        final targetState = await service.inspectTarget(pc);
-        if (!onlyMissing && targets.length > 1 && targetState.hasAny) {
-          batchConflictPolicy ??= await _chooseBatchRestoreConflictPolicy(pc);
-          if (batchConflictPolicy == null) {
-            cancelled = true;
-            break;
-          }
-          if (batchConflictPolicy == RestoreConflictPolicy.skipAllExisting) {
-            skippedExisting++;
-            if (mounted) {
-              setState(() {
-                _restoreStatus =
-                    'Restoring… ${restored + skippedWithoutBackups + skippedExisting + failures.length} of ${targets.length}';
-                _lastActionStatus = 'Restore: $_restoreStatus';
-              });
-            }
-            continue;
-          }
-        }
-        if (!useLatest) {
+        if (!useLatest && batchConflictPolicy == null) {
           final selected = await _chooseRestoreVersion(
             pc,
-            versions,
+            preparation.versions,
             targetState,
             service,
-            overwriteApproved:
-                batchConflictPolicy == RestoreConflictPolicy.overwriteAll,
           );
           if (selected == null) {
             cancelled = true;
@@ -1697,45 +2033,90 @@ class _DeploymentPageState extends State<DeploymentPage> {
           version = selected;
         }
 
-        final includedFiles = includedFilesByPc?[pc];
-        final result = await service.restore(
-          pc,
-          version,
-          onlyMissing: onlyMissing && includedFiles == null,
-          includedFiles: includedFiles,
-        );
-        if (result.success) {
-          restored++;
-        } else {
-          failures.add('$pc: ${result.error}');
-        }
+        pending.add((
+          pc: pc,
+          version: version,
+          includedFiles: includedFilesByPc?[pc],
+          onlyMissing: restoreOnlyMissing && includedFilesByPc?[pc] == null,
+        ));
       } on Object catch (error) {
         failures.add('$pc: $error');
+        completed++;
       }
       if (mounted) {
         setState(() {
+          _restoreProgressCompleted = completed;
           _restoreStatus =
-              'Restoring… ${restored + skippedWithoutBackups + skippedExisting + failures.length} of ${targets.length}';
+              'Selecting backups… ${pending.length} of ${preparations.length} ready';
           _lastActionStatus = 'Restore: $_restoreStatus';
         });
       }
     }
+
+    if (!cancelled && !_configurationStopRequested) {
+      setState(() {
+        _restoreStatus = 'Restoring ${pending.length} target(s)…';
+        _lastActionStatus = 'Restore: $_restoreStatus';
+      });
+      final pendingByPc = {for (final item in pending) item.pc: item};
+      await _runConfigurationWorkers(
+        pending.map((item) => item.pc).toList(),
+        workers,
+        (pc) async {
+          final item = pendingByPc[pc]!;
+          try {
+            final result = await service.restore(
+              pc,
+              item.version,
+              onlyMissing: item.onlyMissing,
+              includedFiles: item.includedFiles,
+            );
+            if (result.success) {
+              restored++;
+            } else {
+              failures.add('$pc: ${result.error}');
+            }
+          } on Object catch (error) {
+            failures.add('$pc: $error');
+          }
+          completed++;
+          if (mounted) {
+            setState(() {
+              _restoreProgressCompleted = completed;
+              if (!_configurationStopRequested) {
+                _restoreStatus = 'Restoring… $completed of ${targets.length}';
+                _lastActionStatus = 'Restore: $_restoreStatus';
+              }
+            });
+          }
+        },
+      );
+    }
     if (!mounted) return;
+    final stopped = _configurationStopRequested;
+    final restoredOnlyMissing =
+        onlyMissing ||
+        batchConflictPolicy == RestoreConflictPolicy.restoreOnlyMissing;
+    final usedLatestBackups = useLatest || batchConflictPolicy != null;
     setState(() {
       _isRestoring = false;
-      _restoreStatus = cancelled
+      _restoreStatus = stopped
+          ? 'Restore stopped · $completed of ${targets.length} processed, $restored restored'
+          : cancelled
           ? 'Restore cancelled · $restored restored'
           : failures.isNotEmpty
           ? 'Restore finished with issues · $restored restored, ${failures.length} failed'
-          : 'Restore complete · $restored restored${skippedExisting == 0 ? '' : ', $skippedExisting existing skipped'}${skippedWithoutBackups == 0 ? '' : ', $skippedWithoutBackups without backups'}';
+          : 'Restore complete · $restored restored${skippedExisting == 0 ? '' : ', $skippedExisting without missing configs skipped'}${skippedWithoutBackups == 0 ? '' : ', $skippedWithoutBackups without backups'}';
       _lastActionStatus = 'Restore: $_restoreStatus';
     });
     if (failures.isNotEmpty) {
       _showErrorMessage('Some restores failed:\n\n${failures.join('\n')}');
-    } else if (!cancelled) {
+    } else if (!cancelled && !stopped) {
       _showSuccessMessage(
-        '$restored PC(s) restored from the most recent selected backups.'
-        '${skippedExisting == 0 ? '' : ' $skippedExisting PC(s) with existing configurations were skipped.'}',
+        restoredOnlyMissing
+            ? '$restored PC(s) had missing configurations restored from their latest backups.'
+                  '${skippedExisting == 0 ? '' : ' $skippedExisting PC(s) had no missing configurations.'}'
+            : '$restored PC(s) restored from ${usedLatestBackups ? 'their latest backups' : 'the selected backups'}.',
       );
     }
   }
@@ -1744,9 +2125,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
     String pc,
     List<BackupVersion> versions,
     TargetConfigurationState target,
-    ConfigurationBackupService service, {
-    bool overwriteApproved = false,
-  }) async {
+    ConfigurationBackupService service,
+  ) async {
     final repository = const ConfigurationBackupRepository();
     var selected = versions.first;
     var selectedBackupDates = await repository.fileModifiedDates(
@@ -1859,9 +2239,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                     ? null
                     : () => Navigator.of(dialogContext).pop(selected),
                 child: Text(
-                  target.hasAny && !overwriteApproved
-                      ? 'Overwrite local config'
-                      : 'Restore',
+                  target.hasAny ? 'Overwrite local config' : 'Restore',
                 ),
               ),
             ],
@@ -3018,6 +3396,23 @@ class _DeploymentPageState extends State<DeploymentPage> {
     });
   }
 
+  void _stopConfigurationOperation() {
+    if (!_isBackingUp && !_isRestoring) {
+      _showErrorMessage('The configuration operation could not be stopped.');
+      return;
+    }
+    setState(() {
+      _configurationStopRequested = true;
+      if (_isBackingUp) {
+        _backupStatus = 'Stopping backup after active targets finish…';
+        _lastActionStatus = 'Backup: $_backupStatus';
+      } else {
+        _restoreStatus = 'Stopping restore after active targets finish…';
+        _lastActionStatus = 'Restore: $_restoreStatus';
+      }
+    });
+  }
+
   DeploymentReport _failedRetryReport(String target) {
     return DeploymentReport(
       logFile: '',
@@ -3158,6 +3553,110 @@ class _DeploymentPageState extends State<DeploymentPage> {
       title: 'Error',
       message: message,
       icon: Icons.error_outline,
+    );
+  }
+
+  void _showGroupedTargetIssues({
+    required String title,
+    required String summary,
+    required List<TargetOperationIssue> issues,
+  }) {
+    if (!mounted || issues.isEmpty) return;
+    final groups = groupTargetOperationIssues(issues);
+    final hasErrors = issues.any(
+      (issue) => issue.severity == TargetOperationIssueSeverity.error,
+    );
+    unawaited(
+      showDialog<void>(
+        context: context,
+        builder: (dialogContext) {
+          final colors = Theme.of(dialogContext).colorScheme;
+          return AlertDialog(
+            title: Row(
+              children: [
+                Icon(
+                  hasErrors ? Icons.error_outline : Icons.warning_amber_rounded,
+                  color: hasErrors ? colors.error : colors.tertiary,
+                ),
+                const SizedBox(width: 10),
+                Expanded(child: Text(title)),
+              ],
+            ),
+            content: SizedBox(
+              width: 640,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 520),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(summary),
+                    const SizedBox(height: 14),
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: groups.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 8),
+                        itemBuilder: (context, index) {
+                          final group = groups[index];
+                          final isError =
+                              group.severity ==
+                              TargetOperationIssueSeverity.error;
+                          final affectedLabel = group.pcs.length == 1
+                              ? '1 PC affected'
+                              : '${group.pcs.length} PCs affected';
+                          final severityLabel = isError ? 'Error' : 'Warning';
+                          return Container(
+                            decoration: BoxDecoration(
+                              border: Border.all(color: colors.outlineVariant),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: ExpansionTile(
+                              key: Key('targetIssueGroup-$index'),
+                              leading: Icon(
+                                isError
+                                    ? Icons.error_outline
+                                    : Icons.warning_amber_rounded,
+                                color: isError ? colors.error : colors.tertiary,
+                              ),
+                              title: Text(group.message),
+                              subtitle: Text('$severityLabel · $affectedLabel'),
+                              children: [
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      16,
+                                      0,
+                                      16,
+                                      16,
+                                    ),
+                                    child: SelectableText(
+                                      group.pcs.join('\n'),
+                                      key: Key('targetIssuePcs-$index'),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              FilledButton(
+                key: const Key('groupedIssuesCloseButton'),
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Close'),
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -4263,6 +4762,21 @@ class _DeploymentPageState extends State<DeploymentPage> {
                 ),
               ),
               actions: [
+                if (operationRunning && (_isBackingUp || _isRestoring))
+                  OutlinedButton.icon(
+                    key: const Key('monitoringDetailStopConfigButton'),
+                    onPressed: _configurationStopRequested
+                        ? null
+                        : _stopConfigurationOperation,
+                    icon: const Icon(Icons.stop),
+                    label: Text(
+                      _configurationStopRequested
+                          ? 'Stopping…'
+                          : _isBackingUp
+                          ? 'Stop backup'
+                          : 'Stop restore',
+                    ),
+                  ),
                 FilledButton(
                   onPressed: operationRunning
                       ? null
@@ -5590,6 +6104,10 @@ class _DeploymentPageState extends State<DeploymentPage> {
                 key: const Key('monitoringProgressText'),
               ),
             ],
+            if (_isBackingUp || _isRestoring) ...[
+              const SizedBox(height: 16),
+              _buildConfigurationOperationProgress(),
+            ],
             const SizedBox(height: 16),
             const Divider(),
             const SizedBox(height: 12),
@@ -5614,6 +6132,36 @@ class _DeploymentPageState extends State<DeploymentPage> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildConfigurationOperationProgress() {
+    final isBackup = _isBackingUp;
+    final completed = isBackup
+        ? _backupProgressCompleted
+        : _restoreProgressCompleted;
+    final total = isBackup ? _backupProgressTotal : _restoreProgressTotal;
+    final operation = isBackup ? 'Backup' : 'Restore';
+    final progress = total == 0 ? null : completed / total;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LinearProgressIndicator(
+          key: Key('${operation.toLowerCase()}ProgressBar'),
+          value: progress,
+          minHeight: 8,
+          borderRadius: BorderRadius.circular(999),
+          semanticsLabel: '$operation progress',
+          semanticsValue:
+              '$completed of $total targets $_configurationProgressVerb',
+        ),
+        const SizedBox(height: 8),
+        Text(
+          '$completed of $total targets $_configurationProgressVerb',
+          key: Key('${operation.toLowerCase()}ProgressText'),
+        ),
+      ],
     );
   }
 
@@ -5678,13 +6226,24 @@ class _DeploymentPageState extends State<DeploymentPage> {
       );
     }
     if (_isBackingUp || _isRestoring) {
-      return FilledButton.tonalIcon(
-        onPressed: null,
-        icon: const SizedBox.square(
-          dimension: 18,
-          child: CircularProgressIndicator(strokeWidth: 2),
+      return OutlinedButton.icon(
+        key: const Key('stopConfigurationOperationButton'),
+        onPressed: _configurationStopRequested
+            ? null
+            : _stopConfigurationOperation,
+        icon: _configurationStopRequested
+            ? const SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.stop),
+        label: Text(
+          _configurationStopRequested
+              ? 'Stopping…'
+              : _isBackingUp
+              ? 'Stop backup'
+              : 'Stop restore',
         ),
-        label: Text(_isBackingUp ? 'Backing up…' : 'Restoring…'),
       );
     }
     return ConstrainedBox(

@@ -230,21 +230,29 @@ For example, to deploy the project to remote computers, the app user essentially
 
 ## Release Changelog
 
+### v3.4.3
+
+5 October 2026
+
+- Improve batch backup performance
+- Batch backup and restore operations now have 'do this for all' options
+- Error reports during backup and restore are now grouped for readability
+
 ### v3.4.2
 
 29 September 2026
 
-Added log size and retention management, historical log viewer, log report builder, log and report exporting.
+- Added log size and retention management, historical log viewer, log report builder, log and report exporting.
 
 ### v3.3.2
 
-Improvements to app updating, including checking on launch and automatic re-launch.
+- Improvements to app updating, including checking on launch and automatic re-launch.
 
 ### v3.3.1
 
 28 September 2026
 
-Add download link for SysInternal's BGInfo wherever it is mentioned.
+- Add download link for SysInternal's BGInfo wherever it is mentioned.
 
 ### v3.3.0
 
@@ -312,7 +320,7 @@ Add download link for SysInternal's BGInfo wherever it is mentioned.
 
 - Major changes: Configuration, deployment, and monitoring are now achieved through a GUI app, significantly reducing complexity and hassle on administrators and reducing the barrier to entry.
 
-New features that the app brings:
+#### New features that the app brings
 
 - One-click installation and configuration
 - Monitoring with built-in retry

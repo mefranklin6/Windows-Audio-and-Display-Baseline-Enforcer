@@ -191,6 +191,77 @@ void main() {
     );
   });
 
+  test('groups target operation issues by severity and message', () {
+    final groups = groupTargetOperationIssues(const [
+      TargetOperationIssue(
+        pc: 'PC-002',
+        severity: TargetOperationIssueSeverity.error,
+        message: 'Target is offline or SMB is unavailable.',
+      ),
+      TargetOperationIssue(
+        pc: 'PC-001',
+        severity: TargetOperationIssueSeverity.error,
+        message: 'Target is offline or SMB is unavailable.',
+      ),
+      TargetOperationIssue(
+        pc: 'PC-003',
+        severity: TargetOperationIssueSeverity.warning,
+        message: 'Only audio configuration was backed up.',
+      ),
+    ]);
+
+    expect(groups, hasLength(2));
+    expect(groups.first.severity, TargetOperationIssueSeverity.error);
+    expect(groups.first.pcs, ['PC-001', 'PC-002']);
+    expect(groups.last.severity, TargetOperationIssueSeverity.warning);
+    expect(groups.last.pcs, ['PC-003']);
+  });
+
+  test('normalizes target names in operation errors for grouping', () {
+    expect(
+      normalizeTargetOperationIssue(
+        'PC-042',
+        r'Access denied for \\PC-042\C$\ProgramData\CTS',
+      ),
+      r'Access denied for \\<target>\C$\ProgramData\CTS',
+    );
+  });
+
+  test('offers batch restore modes only for multiple local configurations', () {
+    expect(
+      shouldOfferBatchRestoreModes(
+        selectedTargetCount: 3,
+        localConfigurationTargetCount: 2,
+        onlyMissing: false,
+      ),
+      isTrue,
+    );
+    expect(
+      shouldOfferBatchRestoreModes(
+        selectedTargetCount: 1,
+        localConfigurationTargetCount: 2,
+        onlyMissing: false,
+      ),
+      isFalse,
+    );
+    expect(
+      shouldOfferBatchRestoreModes(
+        selectedTargetCount: 3,
+        localConfigurationTargetCount: 1,
+        onlyMissing: false,
+      ),
+      isFalse,
+    );
+    expect(
+      shouldOfferBatchRestoreModes(
+        selectedTargetCount: 3,
+        localConfigurationTargetCount: 2,
+        onlyMissing: true,
+      ),
+      isFalse,
+    );
+  });
+
   testWidgets('shows deployment configuration controls', (tester) async {
     tester.view.physicalSize = const Size(1200, 1000);
     tester.view.devicePixelRatio = 1;

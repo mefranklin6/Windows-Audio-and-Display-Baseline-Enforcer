@@ -14,7 +14,7 @@ const configurationFileNames = <String>[
 
 enum BackupConflictPolicy { overwriteAll, missingPcsOnly }
 
-enum RestoreConflictPolicy { overwriteAll, skipAllExisting }
+enum RestoreConflictPolicy { overwriteAllWithLatest, restoreOnlyMissing }
 
 class BackupVersion {
   const BackupVersion({
@@ -179,6 +179,23 @@ class ConfigurationBackupService {
   final DateTime Function() clock;
   final ConfigurationBackupRepository repository;
   final String Function(String pc)? targetFolderResolver;
+
+  Future<bool> canReachTarget(
+    String pc, {
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    if (targetFolderResolver != null || _isLocalTarget(pc)) return true;
+
+    Socket? socket;
+    try {
+      socket = await Socket.connect(pc.trim(), 445, timeout: timeout);
+      return true;
+    } on Object {
+      return false;
+    } finally {
+      socket?.destroy();
+    }
+  }
 
   Future<TargetConfigurationState> inspectTarget(String pc) async {
     final files = <String, bool>{};
@@ -411,15 +428,18 @@ class ConfigurationBackupService {
     if (!RegExp(r'^[A-Za-z0-9_.-]+$').hasMatch(value)) {
       throw ArgumentError.value(pc, 'pc', 'contains unsupported characters');
     }
-    final local = {
+    return _isLocalTarget(value)
+        ? r'C:\ProgramData\CTS'
+        : r'\\' + value + r'\C$\ProgramData\CTS';
+  }
+
+  bool _isLocalTarget(String pc) {
+    return {
       'localhost',
       '.',
       '127.0.0.1',
       Platform.localHostname.toLowerCase(),
-    }.contains(value.toLowerCase());
-    return local
-        ? r'C:\ProgramData\CTS'
-        : r'\\' + value + r'\C$\ProgramData\CTS';
+    }.contains(pc.trim().toLowerCase());
   }
 
   String _folderStamp(DateTime date) {
