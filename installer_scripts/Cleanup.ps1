@@ -57,15 +57,21 @@ try {
 
 
     # Consolidate per-script Startup bats into one ordered bat.
-    # Ensures display settings recall runs before BGInfo.
+    # Ensures display settings recall runs before BGInfo / Wallpaper Overlay.
     $displayStartupBatPath = Join-Path $startupFolder 'cts_display_startup.bat'
     $audioStartupBatPath = Join-Path $startupFolder 'cts_audio_startup.bat'
     $bginfoStartupBatPath = Join-Path $startupFolder 'cts_bginfo_startup.bat'
+    $wallpaperStartupBatPath = Join-Path $startupFolder 'cts_wallpaper_startup.bat'
     $consolidatedStartupBatPath = Join-Path $startupFolder 'av_config_recall.bat'
 
     $displayLines = @()
     $audioLines = @()
     $bginfoLines = @()
+    $wallpaperLines = @()
+
+    # A dedicated bat means that installer ran in this deployment.
+    $bginfoDedicated = Test-Path -LiteralPath $bginfoStartupBatPath
+    $wallpaperDedicated = Test-Path -LiteralPath $wallpaperStartupBatPath
 
     if (Test-Path -LiteralPath $displayStartupBatPath) {
         $displayLines = Get-Content -LiteralPath $displayStartupBatPath |
@@ -82,8 +88,13 @@ try {
         Where-Object { $_ -notmatch '^\s*@echo\s+off\s*$' -and $_ -notmatch '^\s*$' }
     }
 
+    if ($wallpaperDedicated) {
+        $wallpaperLines = Get-Content -LiteralPath $wallpaperStartupBatPath |
+        Where-Object { $_ -notmatch '^\s*@echo\s+off\s*$' -and $_ -notmatch '^\s*$' }
+    }
+
     # Back-compat: if dedicated files don't exist but a consolidated file does, extract the lines.
-    if ((($displayLines.Count -eq 0) -or ($audioLines.Count -eq 0) -or ($bginfoLines.Count -eq 0)) -and (Test-Path -LiteralPath $consolidatedStartupBatPath)) {
+    if ((($displayLines.Count -eq 0) -or ($audioLines.Count -eq 0) -or ($bginfoLines.Count -eq 0) -or ($wallpaperLines.Count -eq 0)) -and (Test-Path -LiteralPath $consolidatedStartupBatPath)) {
         $existingLines = Get-Content -LiteralPath $consolidatedStartupBatPath |
         Where-Object { $_ -notmatch '^\s*@echo\s+off\s*$' -and $_ -notmatch '^\s*$' }
 
@@ -96,9 +107,34 @@ try {
         if ($audioLines.Count -eq 0) {
             $audioLines = $existingLines | Where-Object { $_ -match '(?i)recall_audio_config\.ps1' }
         }
+        if ($wallpaperLines.Count -eq 0) {
+            $wallpaperLines = $existingLines | Where-Object { $_ -match '(?i)apply_wallpaper_overlay\.ps1' }
+        }
     }
 
-    if (($displayLines.Count -gt 0) -or ($audioLines.Count -gt 0) -or ($bginfoLines.Count -gt 0)) {
+    # BGInfo and Wallpaper Overlay both set the wallpaper, so only one may run.
+    # The one installed in this deployment (dedicated bat) replaces the one carried over.
+    $bginfoLines = @($bginfoLines)
+    $wallpaperLines = @($wallpaperLines)
+    if (($bginfoLines.Count -gt 0) -and ($wallpaperLines.Count -gt 0)) {
+        if ($bginfoDedicated -and -not $wallpaperDedicated) {
+            $wallpaperLines = @()
+            Write-Output "INFO: BGInfo replaces Wallpaper Overlay in the Startup bat"
+        }
+        elseif ($wallpaperDedicated -and -not $bginfoDedicated) {
+            $bginfoLines = @()
+            Write-Output "INFO: Wallpaper Overlay replaces BGInfo in the Startup bat"
+        }
+        else {
+            $bginfoLines = @()
+            Write-Output "WARNING: Both BGInfo and Wallpaper Overlay are set to run at login; keeping Wallpaper Overlay only"
+        }
+    }
+
+    # Both occupy the same slot: after display and audio recall.
+    $backgroundLines = @($bginfoLines) + @($wallpaperLines)
+
+    if (($displayLines.Count -gt 0) -or ($audioLines.Count -gt 0) -or ($backgroundLines.Count -gt 0)) {
         $newContent = @('@echo off')
         if ($displayLines.Count -gt 0) {
             $newContent += $displayLines
@@ -109,11 +145,11 @@ try {
         if ($audioLines.Count -gt 0) {
             $newContent += $audioLines
         }
-        if ((($displayLines.Count -gt 0) -or ($audioLines.Count -gt 0)) -and ($bginfoLines.Count -gt 0)) {
+        if ((($displayLines.Count -gt 0) -or ($audioLines.Count -gt 0)) -and ($backgroundLines.Count -gt 0)) {
             $newContent += ''
         }
-        if ($bginfoLines.Count -gt 0) {
-            $newContent += $bginfoLines
+        if ($backgroundLines.Count -gt 0) {
+            $newContent += $backgroundLines
         }
 
         Set-ContentWithRetry -LiteralPath $consolidatedStartupBatPath -Value $newContent
@@ -123,6 +159,7 @@ try {
         Remove-Item -LiteralPath $displayStartupBatPath -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $audioStartupBatPath -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $bginfoStartupBatPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $wallpaperStartupBatPath -Force -ErrorAction SilentlyContinue
     }
     else {
         Write-Output "INFO: No CTS startup bats found to consolidate"

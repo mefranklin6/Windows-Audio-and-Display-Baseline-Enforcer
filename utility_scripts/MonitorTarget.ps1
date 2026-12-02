@@ -31,6 +31,12 @@ function New-BaseResult {
         bginfo_background        = $false
         bginfo_startup           = $false
         bginfo_startup_method    = ''
+        wallpaper_overlay_deployed = $false
+        wallpaper_overlay_renderer = $false
+        wallpaper_overlay_config = $false
+        wallpaper_overlay_background = $false
+        wallpaper_overlay_startup = $false
+        wallpaper_overlay_startup_method = ''
         audio_device_cmdlets_versions = @()
         display_config_versions  = @()
         audio_configuration      = $null
@@ -224,6 +230,47 @@ $inspection = {
     else {
         ''
     }
+    $overlayFolder = Join-Path $ctsFolder 'WallpaperOverlay'
+    $overlayConfigPath = Join-Path $overlayFolder 'wallpaper_overlay.json'
+    $overlayRenderer = $ctsDeployed -and
+        (Test-Path -LiteralPath (Join-Path $ctsFolder 'apply_wallpaper_overlay.ps1') -PathType Leaf)
+    $overlayConfig = $false
+    $overlayBackground = $false
+    if ($ctsDeployed -and (Test-Path -LiteralPath $overlayConfigPath -PathType Leaf)) {
+        try {
+            $overlayJson = Get-Content -LiteralPath $overlayConfigPath -Raw | ConvertFrom-Json
+            $overlayConfig = $true
+            $overlayImageProperty = $overlayJson.background.PSObject.Properties['image']
+            if ($null -ne $overlayImageProperty) {
+                $overlayBackground = Test-Path -LiteralPath (Join-Path $overlayFolder ([string]$overlayImageProperty.Value)) -PathType Leaf
+            }
+            else {
+                # A solid-color background needs no image file.
+                $overlayBackground = $null -ne $overlayJson.background.PSObject.Properties['color']
+            }
+        }
+        catch {
+            $overlayConfig = $false
+        }
+    }
+    $standaloneOverlayStartup = Test-Path -LiteralPath (Join-Path $startupFolder 'cts_wallpaper_startup.bat') -PathType Leaf
+    $consolidatedOverlayStartup = $false
+    $startupRecallPath = Join-Path $startupFolder 'av_config_recall.bat'
+    if (Test-Path -LiteralPath $startupRecallPath -PathType Leaf) {
+        $startupRecallContent = Get-Content -LiteralPath $startupRecallPath -Raw -ErrorAction SilentlyContinue
+        $consolidatedOverlayStartup = ($null -ne $startupRecallContent) -and
+            ($startupRecallContent.IndexOf('apply_wallpaper_overlay.ps1', [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+    }
+    $overlayStartup = $standaloneOverlayStartup -or $consolidatedOverlayStartup
+    $overlayStartupMethod = if ($standaloneOverlayStartup) {
+        'cts_wallpaper_startup.bat'
+    }
+    elseif ($consolidatedOverlayStartup) {
+        'av_config_recall.bat'
+    }
+    else {
+        ''
+    }
     $displayProfilePath = Join-Path $ctsFolder 'display_config_profile.xml'
     $audioLevelsPath = Join-Path $ctsFolder 'audio_levels.json'
     $audioDevicesPath = Join-Path $ctsFolder 'audio_device_list.json'
@@ -278,6 +325,12 @@ $inspection = {
         bginfo_background        = $bgInfoBackground
         bginfo_startup           = $bgInfoStartup
         bginfo_startup_method    = $bgInfoStartupMethod
+        wallpaper_overlay_deployed = $overlayRenderer -and $overlayConfig -and $overlayBackground -and $overlayStartup
+        wallpaper_overlay_renderer = $overlayRenderer
+        wallpaper_overlay_config = $overlayConfig
+        wallpaper_overlay_background = $overlayBackground
+        wallpaper_overlay_startup = $overlayStartup
+        wallpaper_overlay_startup_method = $overlayStartupMethod
         audio_device_cmdlets_versions = @(
             Get-Module -ListAvailable -Name 'AudioDeviceCmdlets' -ErrorAction SilentlyContinue |
                 Select-Object -ExpandProperty Version |

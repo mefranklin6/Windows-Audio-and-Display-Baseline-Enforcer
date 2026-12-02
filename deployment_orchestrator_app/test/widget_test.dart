@@ -8,7 +8,10 @@ import 'package:deployment_orchestrator_app/app_settings.dart';
 import 'package:deployment_orchestrator_app/configuration_backup.dart';
 import 'package:deployment_orchestrator_app/main.dart';
 import 'package:deployment_orchestrator_app/log_management.dart';
+import 'package:deployment_orchestrator_app/native_orchestrator.dart';
 import 'package:deployment_orchestrator_app/update_checker.dart';
+import 'package:deployment_orchestrator_app/wallpaper_designer.dart';
+import 'package:deployment_orchestrator_app/wallpaper_overlay.dart';
 
 class MemorySettingsStore implements SettingsStore {
   MemorySettingsStore([Map<String, dynamic>? initial])
@@ -32,6 +35,8 @@ DeploymentOrchestratorApp testApp({
   WebUrlLauncher? webUrlLauncher,
   UpdateChecker? updateChecker,
   BgInfoAssetValidator? bgInfoAssetValidator,
+  WallpaperOverlayValidator? wallpaperOverlayValidator,
+  WallpaperRendererFactory? wallpaperRendererFactory,
   SettingsStore? settingsStore,
   LogCleaner? logCleaner,
 }) {
@@ -49,6 +54,8 @@ DeploymentOrchestratorApp testApp({
           downloadUrl: null,
         ),
     bgInfoAssetValidator: bgInfoAssetValidator,
+    wallpaperOverlayValidator: wallpaperOverlayValidator,
+    wallpaperRendererFactory: wallpaperRendererFactory,
     settingsStore: settingsStore ?? MemorySettingsStore(),
     logSummaryReader: (_) async =>
         const LogStorageSummary(bytes: 0, fileCount: 0),
@@ -60,6 +67,42 @@ DeploymentOrchestratorApp testApp({
           failedFiles: 0,
         ),
   );
+}
+
+// A 1x1 transparent PNG, so preview tests can decode a real image.
+const _tinyPng = <int>[
+  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, //
+  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+  0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+  0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// Answers the execution policy check and preview renders without PowerShell.
+class FakeRendererExecutor implements CommandExecutor {
+  final List<List<String>> calls = [];
+
+  @override
+  bool get isCancelled => false;
+
+  @override
+  void cancel() {}
+
+  @override
+  Future<CommandResult> run(
+    String executable,
+    List<String> arguments, {
+    required String workingDirectory,
+  }) async {
+    calls.add(arguments);
+    final output = arguments.indexOf('-PreviewOutput');
+    if (output >= 0) {
+      File(arguments[output + 1]).writeAsBytesSync(_tinyPng);
+      return const CommandResult(exitCode: 0, stdout: 'INFO: Preview written');
+    }
+    return const CommandResult(exitCode: 0);
+  }
 }
 
 void main() {
@@ -873,6 +916,8 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('deployButton')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('deployButton')));
     await tester.pumpAndSettle();
 
@@ -1257,5 +1302,292 @@ void main() {
     });
 
     expect(report.pcs.single.isUninstalled, isTrue);
+  });
+
+  testWidgets('asks for a folder before enabling Wallpaper Overlay', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      testApp(
+        directoryPicker: (initial) async => '$initial\\Fall',
+        wallpaperOverlayValidator: (_) async =>
+            const WallpaperOverlayFolderValidation([]),
+      ),
+    );
+    await tester.pump();
+
+    await tester.ensureVisible(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.tap(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.pumpAndSettle();
+    expect(find.text(wallpaperOverlayFolderHelp), findsOneWidget);
+    expect(
+      find.byKey(const Key('wallpaperOverlayModalDesignerButton')),
+      findsOneWidget,
+    );
+
+    await tester.tap(
+      find.byKey(const Key('wallpaperOverlayModalSelectButton')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<SwitchListTile>(
+            find.byKey(const Key('wallpaperOverlaySwitch')),
+          )
+          .value,
+      isTrue,
+    );
+  });
+
+  testWidgets('keeps an invalid Wallpaper Overlay folder disabled', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      testApp(
+        settingsStore: MemorySettingsStore({
+          'wallpaper_overlay_folder': r'C:\Profiles\Broken',
+        }),
+        wallpaperOverlayValidator: (_) async =>
+            const WallpaperOverlayFolderValidation([
+              'Add wallpaper_overlay.json to the folder.',
+            ]),
+      ),
+    );
+    await tester.pump();
+
+    await tester.ensureVisible(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.tap(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Wallpaper overlay folder needs attention'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('• Add wallpaper_overlay.json to the folder.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('wallpaperOverlayErrorCloseButton')));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<SwitchListTile>(
+            find.byKey(const Key('wallpaperOverlaySwitch')),
+          )
+          .value,
+      isFalse,
+    );
+  });
+
+  testWidgets('BGInfo and Wallpaper Overlay are mutually exclusive', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final store = MemorySettingsStore({
+      'bginfo_install': true,
+      'bginfo_folder': r'C:\BGInfo\Old',
+      'wallpaper_overlay_folder': r'C:\Profiles\Fall',
+    });
+
+    await tester.pumpWidget(
+      testApp(
+        settingsStore: store,
+        bgInfoAssetValidator: (_) async => const BgInfoFolderValidation.valid(),
+        wallpaperOverlayValidator: (_) async =>
+            const WallpaperOverlayFolderValidation([]),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    bool switchValue(String key) =>
+        tester.widget<SwitchListTile>(find.byKey(Key(key))).value;
+    expect(switchValue('bgInfoSwitch'), isTrue);
+
+    await tester.ensureVisible(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.tap(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.pumpAndSettle();
+    expect(switchValue('wallpaperOverlaySwitch'), isTrue);
+    expect(switchValue('bgInfoSwitch'), isFalse);
+    expect(
+      find.textContaining('BGInfo was turned off because Wallpaper Overlay'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('persistentMessageCloseButton')));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.byKey(const Key('bgInfoSwitch')));
+    await tester.tap(find.byKey(const Key('bgInfoSwitch')));
+    await tester.pumpAndSettle();
+    expect(switchValue('bgInfoSwitch'), isTrue);
+    expect(switchValue('wallpaperOverlaySwitch'), isFalse);
+
+    await tester.pump(const Duration(seconds: 2));
+    expect(store.value?['bginfo_install'], isTrue);
+    expect(store.value?['wallpaper_overlay_install'], isFalse);
+    expect(store.value?['wallpaper_overlay_folder'], r'C:\Profiles\Fall');
+  });
+
+  testWidgets('prefers Wallpaper Overlay when settings enable both', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      testApp(
+        settingsStore: MemorySettingsStore({
+          'bginfo_install': true,
+          'bginfo_folder': r'C:\BGInfo\Old',
+          'wallpaper_overlay_install': true,
+          'wallpaper_overlay_folder': r'C:\Profiles\Fall',
+        }),
+        bgInfoAssetValidator: (_) async => const BgInfoFolderValidation.valid(),
+        wallpaperOverlayValidator: (_) async =>
+            const WallpaperOverlayFolderValidation([]),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    bool switchValue(String key) =>
+        tester.widget<SwitchListTile>(find.byKey(Key(key))).value;
+    expect(switchValue('wallpaperOverlaySwitch'), isTrue);
+    expect(switchValue('bgInfoSwitch'), isFalse);
+  });
+
+  testWidgets('wallpaper designer previews with the renderer at 200% text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final executor = FakeRendererExecutor();
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-test-'),
+    );
+    addTearDown(() => tester.runAsync(() => work!.delete(recursive: true)));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    // The preview runs real file I/O, so give it real time until it settles.
+    String previewStatus() => tester
+        .widget<Text>(find.byKey(const Key('designerPreviewStatus')))
+        .data!;
+    for (var i = 0; i < 100; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 700));
+      if (previewStatus() == 'Preview updated.') break;
+    }
+
+    expect(tester.takeException(), isNull);
+    expect(previewStatus(), 'Preview updated.');
+    expect(find.byKey(const Key('designerPreviewImage')), findsOneWidget);
+    expect(
+      executor.calls.any((call) => call.contains('-Command')),
+      isTrue,
+      reason: 'checks the execution policy before rendering',
+    );
+    final previewCall = executor.calls.firstWhere(
+      (call) => call.contains('-PreviewOutput'),
+    );
+    expect(previewCall, contains('-AssetDirectory'));
+
+    // Editing a line marks the layout unsaved; an unknown field pauses preview.
+    await tester.ensureVisible(find.byKey(const Key('designerLineText-0-0')));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const Key('designerLineText-0-0')),
+      'Hello {Nobody}',
+    );
+    await tester.pump();
+    expect(find.textContaining('Wallpaper designer (unsaved)'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(find.textContaining('Preview paused'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('designerProblems')));
+    await tester.pump();
+    expect(find.textContaining('uses {Nobody}'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('parses Wallpaper Overlay monitoring results and intent', () {
+    final result = MonitoringPcResult.fromJson({
+      'pc': 'PC-002',
+      'online': true,
+      'winrm': true,
+      'cts_deployed': true,
+      'audio_configured': true,
+      'display_configured': true,
+      'logout_shortcut': true,
+      'reboot_shortcut': true,
+      'wallpaper_overlay_deployed': false,
+      'wallpaper_overlay_renderer': true,
+      'wallpaper_overlay_config': true,
+      'wallpaper_overlay_background': true,
+      'wallpaper_overlay_startup': false,
+      'wallpaper_overlay_startup_method': '',
+      'audio_device_cmdlets_versions': ['3.3'],
+      'display_config_versions': ['6.0.1'],
+      'deployment_intent': {
+        'recorded_at': '2026-12-01T00:00:00Z',
+        'audio_recall': true,
+        'display_recall': true,
+        'bginfo_install': false,
+        'desktop_shortcuts': true,
+        'wallpaper_overlay_install': true,
+      },
+    });
+
+    expect(result.wallpaperOverlayRenderer, isTrue);
+    expect(result.wallpaperOverlayStartup, isFalse);
+    expect(result.deploymentIntent?.wallpaperOverlayInstall, isTrue);
+    // Requested but not running at login: not healthy.
+    expect(isHealthyMonitoringResult(result), isFalse);
+
+    final older = MonitoringPcResult.fromJson({
+      'pc': 'PC-003',
+      'online': true,
+      'winrm': true,
+      'cts_deployed': true,
+      'audio_configured': true,
+      'display_configured': true,
+      'logout_shortcut': true,
+      'reboot_shortcut': true,
+      'audio_device_cmdlets_versions': ['3.3'],
+      'display_config_versions': ['6.0.1'],
+      'deployment_intent': {
+        'recorded_at': '2025-01-01T00:00:00Z',
+        'bginfo_install': false,
+      },
+    });
+    // Records from before Wallpaper Overlay never requested it.
+    expect(older.deploymentIntent?.wallpaperOverlayInstall, isFalse);
+    expect(isHealthyMonitoringResult(older), isTrue);
   });
 }

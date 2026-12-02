@@ -52,6 +52,7 @@ venv/
 
 # Repository runtime data
 /BGInfo/
+/WallpaperOverlay/
 /logs/
 /targets.txt
 
