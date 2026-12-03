@@ -19,9 +19,12 @@
     HKLM/HKCU registry values are read.
 
     Preview mode (-PreviewOutput) renders to a PNG file and never changes the registry,
-    the cache or the wallpaper. -ResolveFieldsOnly prints the resolved field values as
+    the cache or the wallpaper; its last stdout line is each text block's box in pixels,
+    as JSON, for the designer's drag and resize. -ResolveFieldsOnly prints the resolved field values as
     JSON on the last stdout line. -ValidateOnly checks the config and background file
-    and exits. None of these three modes change anything on the computer.
+    and exits. -Serve renders previews for the app's designer from request files in
+    -ServeDirectory, keeping PowerShell loaded between edits. None of these modes change
+    anything on the computer.
 
     Requires Windows PowerShell 5.1 or PowerShell 7 in FullLanguage mode.
 #>
@@ -52,7 +55,16 @@ param(
     [switch]$ResolveFieldsOnly,
 
     [Parameter(Mandatory = $false)]
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$Serve,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ServeDirectory,
+
+    [Parameter(Mandatory = $false)]
+    [int]$ParentProcessId = 0
 )
 
 # Constrained Language Mode (AppLocker/WDAC) blocks the .NET calls below, and execution
@@ -65,10 +77,13 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$script:RendererVersion = '1.0.0'
+$script:RendererVersion = '1.2.0'
 $script:SchemaVersion = 1
 $script:ReferenceHeight = 1080.0
-$script:IsPreview = -not [string]::IsNullOrWhiteSpace($PreviewOutput)
+# The taskbar is presumed to be at the bottom of the screen, at the Windows 11 default
+# height of 48 pixels at 100% scaling. Bottom positions are measured from its top edge.
+$script:TaskbarHeight = 48.0
+$script:IsPreview = $Serve -or -not [string]::IsNullOrWhiteSpace($PreviewOutput)
 $script:LogPath = $null
 $script:Warnings = New-Object System.Collections.Generic.List[string]
 
@@ -82,7 +97,8 @@ $script:BuiltinNames = @(
 $script:Anchors = @(
     'topLeft', 'topCenter', 'topRight',
     'middleLeft', 'center', 'middleRight',
-    'bottomLeft', 'bottomCenter', 'bottomRight'
+    'bottomLeft', 'bottomCenter', 'bottomRight',
+    'custom'
 )
 $script:ImageExtensions = @('.jpg', '.jpeg', '.png', '.bmp', '.gif')
 
@@ -667,6 +683,75 @@ function Read-BackgroundImage {
     return @{ Image = $image; Stream = $stream }
 }
 
+function Initialize-RenderQuality {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Drawing.Graphics]$Graphics
+    )
+
+    $Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $Graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $Graphics.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+}
+
+# The background scaled to the screen, kept between renders in -Serve mode so the
+# designer's preview does not decode and resize the photo on every edit.
+$script:ScaledBackground = $null
+
+function Get-ScaledBackground {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $true)]
+        [int]$Width,
+
+        [Parameter(Mandatory = $true)]
+        [int]$Height
+    )
+
+    $file = Get-Item -LiteralPath $Path
+    $key = '{0}|{1}|{2}|{3}|{4}' -f $file.FullName, $file.Length, $file.LastWriteTimeUtc.Ticks, $Width, $Height
+    if ($null -ne $script:ScaledBackground -and $script:ScaledBackground.Key -eq $key) {
+        return $script:ScaledBackground.Bitmap
+    }
+    if ($null -ne $script:ScaledBackground) {
+        $script:ScaledBackground.Bitmap.Dispose()
+        $script:ScaledBackground = $null
+    }
+
+    $loaded = Read-BackgroundImage -Path $Path
+    $bitmap = New-Object System.Drawing.Bitmap($Width, $Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $attributes = New-Object System.Drawing.Imaging.ImageAttributes
+    try {
+        Initialize-RenderQuality -Graphics $graphics
+        $graphics.Clear([System.Drawing.Color]::Black)
+        # Cover-crop the image, like Windows "Fill".
+        $image = $loaded.Image
+        $scale = [Math]::Max($Width / [double]$image.Width, $Height / [double]$image.Height)
+        $drawWidth = $image.Width * $scale
+        $drawHeight = $image.Height * $scale
+        $destination = New-Object System.Drawing.RectangleF((($Width - $drawWidth) / 2.0), (($Height - $drawHeight) / 2.0), $drawWidth, $drawHeight)
+        $attributes.SetWrapMode([System.Drawing.Drawing2D.WrapMode]::TileFlipXY)
+        $graphics.DrawImage($image, [System.Drawing.Rectangle]::Round($destination), 0, 0, $image.Width, $image.Height, [System.Drawing.GraphicsUnit]::Pixel, $attributes)
+    }
+    catch {
+        $bitmap.Dispose()
+        throw
+    }
+    finally {
+        $attributes.Dispose()
+        $graphics.Dispose()
+        $loaded.Image.Dispose()
+        $loaded.Stream.Dispose()
+    }
+
+    $script:ScaledBackground = @{ Key = $key; Bitmap = $bitmap }
+    return $bitmap
+}
+
 function Invoke-OverlayRender {
     param(
         [Parameter(Mandatory = $true)]
@@ -686,44 +771,41 @@ function Invoke-OverlayRender {
         [int]$Height,
 
         [Parameter(Mandatory = $true)]
-        [string]$OutputPath
+        [string]$OutputPath,
+
+        # Height of the taskbar in pixels. Previews presume 100% scaling at 1080 pixels tall.
+        [Parameter(Mandatory = $false)]
+        [double]$TaskbarPixels = -1
     )
 
-    $bitmap = New-Object System.Drawing.Bitmap($Width, $Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    if ($TaskbarPixels -lt 0) {
+        $TaskbarPixels = $script:TaskbarHeight * $Height / $script:ReferenceHeight
+    }
+
+    # Background: solid color, or a copy of the image scaled like Windows "Fill".
+    $color = Get-OptionalProperty -Object $Config.background -Name 'color'
+    if ($null -ne $color) {
+        $bitmap = New-Object System.Drawing.Bitmap($Width, $Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    }
+    else {
+        $scaled = Get-ScaledBackground -Path $BackgroundPath -Width $Width -Height $Height
+        $bitmap = $scaled.Clone((New-Object System.Drawing.Rectangle(0, 0, $Width, $Height)), [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    }
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $disposables = New-Object System.Collections.Generic.List[System.IDisposable]
     $fontCache = @{}
 
     try {
-        $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-        $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $graphics.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
-
-        # Background: solid color, or the image cover-cropped like Windows "Fill".
-        $background = $Config.background
-        $color = Get-OptionalProperty -Object $background -Name 'color'
+        Initialize-RenderQuality -Graphics $graphics
         if ($null -ne $color) {
             $graphics.Clear((ConvertTo-DrawingColor $color))
-        }
-        else {
-            $graphics.Clear([System.Drawing.Color]::Black)
-            $loaded = Read-BackgroundImage -Path $BackgroundPath
-            $disposables.Add($loaded.Image)
-            $disposables.Add($loaded.Stream)
-            $image = $loaded.Image
-            $scale = [Math]::Max($Width / [double]$image.Width, $Height / [double]$image.Height)
-            $drawWidth = $image.Width * $scale
-            $drawHeight = $image.Height * $scale
-            $destination = New-Object System.Drawing.RectangleF((($Width - $drawWidth) / 2.0), (($Height - $drawHeight) / 2.0), $drawWidth, $drawHeight)
-            $attributes = New-Object System.Drawing.Imaging.ImageAttributes
-            $disposables.Add($attributes)
-            $attributes.SetWrapMode([System.Drawing.Drawing2D.WrapMode]::TileFlipXY)
-            $graphics.DrawImage($image, [System.Drawing.Rectangle]::Round($destination), 0, 0, $image.Width, $image.Height, [System.Drawing.GraphicsUnit]::Pixel, $attributes)
         }
 
         $pixelScale = $Height / $script:ReferenceHeight
         $format = [System.Drawing.StringFormat]::GenericTypographic
+        # Where each block landed, in pixels. Preview mode reports this so the designer
+        # can draw selection boxes for drag and resize.
+        $layout = New-Object System.Collections.Generic.List[object]
 
         foreach ($block in @(Get-OptionalProperty -Object $Config -Name 'blocks' -Default @())) {
             $align = Get-OptionalProperty -Object $block -Name 'align' -Default 'left'
@@ -767,17 +849,35 @@ function Invoke-OverlayRender {
             }
 
             # Anchor the block, then apply the offsets (percent of the screen, inward from the anchored edge).
+            # The bottom edge is the top of the taskbar, so bottom text isn't hidden behind it.
             $anchor = [string]$block.anchor
             $offsetX = [double](Get-OptionalProperty -Object $block -Name 'offsetX' -Default 0) / 100.0 * $Width
             $offsetY = [double](Get-OptionalProperty -Object $block -Name 'offsetY' -Default 0) / 100.0 * $Height
 
-            if ($anchor -match 'Left$') { $left = $offsetX }
-            elseif ($anchor -match 'Right$') { $left = $Width - $offsetX - $blockWidth }
-            else { $left = ($Width - $blockWidth) / 2.0 + $offsetX }
+            if ($anchor -eq 'custom') {
+                # A block placed by dragging: the offsets are the point where its top meets
+                # its left edge, center or right edge (by line alignment), measured from the
+                # screen's top-left corner. Longer text grows away from that point.
+                $alignFactor = switch ($align) { 'right' { 1.0 } 'center' { 0.5 } default { 0.0 } }
+                $left = $offsetX - $alignFactor * $blockWidth
+                $top = $offsetY
+            }
+            else {
+                if ($anchor -match 'Left$') { $left = $offsetX }
+                elseif ($anchor -match 'Right$') { $left = $Width - $offsetX - $blockWidth }
+                else { $left = ($Width - $blockWidth) / 2.0 + $offsetX }
 
-            if ($anchor -match '^top') { $top = $offsetY }
-            elseif ($anchor -match '^bottom') { $top = $Height - $offsetY - $blockHeight }
-            else { $top = ($Height - $blockHeight) / 2.0 + $offsetY }
+                if ($anchor -match '^top') { $top = $offsetY }
+                elseif ($anchor -match '^bottom') { $top = $Height - $TaskbarPixels - $offsetY - $blockHeight }
+                else { $top = ($Height - $blockHeight) / 2.0 + $offsetY }
+            }
+
+            $layout.Add([ordered]@{
+                    left   = [Math]::Round($left, 2)
+                    top    = [Math]::Round($top, 2)
+                    width  = [Math]::Round($blockWidth, 2)
+                    height = [Math]::Round($blockHeight, 2)
+                })
 
             $y = $top
             foreach ($entry in $measured) {
@@ -811,8 +911,16 @@ function Invoke-OverlayRender {
         }
 
         $temporary = "$OutputPath.$PID.tmp"
-        $bitmap.Save($temporary, [System.Drawing.Imaging.ImageFormat]::Png)
+        # Previews may ask for BMP, which is much faster to write than PNG.
+        $imageFormat = if ($OutputPath -match '(?i)\.bmp$') {
+            [System.Drawing.Imaging.ImageFormat]::Bmp
+        }
+        else {
+            [System.Drawing.Imaging.ImageFormat]::Png
+        }
+        $bitmap.Save($temporary, $imageFormat)
         Move-Item -LiteralPath $temporary -Destination $OutputPath -Force
+        return , $layout.ToArray()
     }
     finally {
         foreach ($item in $disposables) { $item.Dispose() }
@@ -835,6 +943,9 @@ public static extern bool SetProcessDPIAware();
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern int GetSystemMetrics(int index);
 
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetDpiForSystem();
+
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
 public static extern bool SystemParametersInfo(uint action, uint uiParam, string pvParam, uint winIni);
 '@
@@ -849,7 +960,18 @@ function Get-PrimaryScreenSize {
     if ($width -le 0 -or $height -le 0) {
         throw 'Could not read the primary screen size.'
     }
-    return @{ Width = $width; Height = $height }
+
+    # The taskbar grows with display scaling (for example 72 pixels at 150%).
+    $dpi = 96
+    try {
+        $systemDpi = [CtsWallpaperOverlay.NativeMethods]::GetDpiForSystem()
+        if ($systemDpi -gt 0) { $dpi = [int]$systemDpi }
+    }
+    catch {
+        Write-OverlayLog -Level WARNING -Message "Could not read display scaling; presuming 100%: $($_.Exception.Message)"
+    }
+    $taskbar = [Math]::Round($script:TaskbarHeight * $dpi / 96.0)
+    return @{ Width = $width; Height = $height; TaskbarPixels = $taskbar }
 }
 
 function Test-WallpaperPolicy {
@@ -926,39 +1048,213 @@ function Get-FileSha256 {
 }
 
 ###############################################################################
+# Loading and previews
+###############################################################################
+
+function Read-OverlayProfile {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$AssetDirectory
+    )
+
+    $Path = [System.IO.Path]::GetFullPath($Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Config file not found: $Path"
+    }
+    if ((Get-Item -LiteralPath $Path).Length -gt 1MB) {
+        throw "Config file is larger than 1 MB: $Path"
+    }
+
+    $text = [System.IO.File]::ReadAllText($Path)
+    $parsed = $text | ConvertFrom-Json
+    Assert-OverlayConfig -Config $parsed
+
+    # Preview renders an unsaved config from a temp folder; the image stays in the profile folder.
+    $directory = if ([string]::IsNullOrWhiteSpace($AssetDirectory)) {
+        Split-Path -Parent $Path
+    }
+    else {
+        [System.IO.Path]::GetFullPath($AssetDirectory)
+    }
+    $background = $null
+    $image = Get-OptionalProperty -Object $parsed.background -Name 'image'
+    if ($null -ne $image) {
+        $background = Join-Path $directory $image
+        if (-not (Test-Path -LiteralPath $background -PathType Leaf)) {
+            throw "Background image not found: $background"
+        }
+    }
+
+    return @{ Path = $Path; Text = $text; Config = $parsed; BackgroundPath = $background }
+}
+
+function Invoke-OverlayPreview {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$AssetDirectory,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath,
+
+        [Parameter(Mandatory = $true)]
+        [int]$Width,
+
+        [Parameter(Mandatory = $true)]
+        [int]$Height,
+
+        [Parameter(Mandatory = $false)]
+        [hashtable]$Overrides = @{}
+    )
+
+    $overlayProfile = Read-OverlayProfile -Path $Path -AssetDirectory $AssetDirectory
+    $Width = [Math]::Min([Math]::Max($Width, 320), 7680)
+    $Height = [Math]::Min([Math]::Max($Height, 240), 4320)
+    $values = Resolve-OverlayField -Config $overlayProfile.Config -Overrides $Overrides
+    $OutputPath = [System.IO.Path]::GetFullPath($OutputPath)
+    $layout = Invoke-OverlayRender -Config $overlayProfile.Config -Values $values -BackgroundPath $overlayProfile.BackgroundPath -Width $Width -Height $Height -OutputPath $OutputPath
+    Write-OverlayLog -Level INFO -Message "Preview written to $OutputPath ($Width x $Height)"
+    # The last stdout line is the block layout as JSON, for the designer.
+    $layoutResult = [ordered]@{ width = $Width; height = $Height; blocks = @($layout) }
+    [Console]::Out.WriteLine(($layoutResult | ConvertTo-Json -Compress -Depth 4))
+}
+
+function Invoke-OverlayPreviewRequest {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RequestText,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Directory
+    )
+
+    $request = $RequestText | ConvertFrom-Json
+    $output = [System.IO.Path]::GetFullPath([string]$request.output)
+    # Previews may only be written into the server's own folder.
+    if (-not ([System.IO.Path]::GetDirectoryName($output)).Equals($Directory, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $output -notmatch '(?i)\.(bmp|png)$') {
+        throw "Preview output must be a .bmp or .png file in $Directory."
+    }
+    $requestOverrides = @{}
+    $samples = Get-OptionalProperty -Object $request -Name 'samples'
+    if ($null -ne $samples) {
+        foreach ($property in $samples.PSObject.Properties) {
+            $requestOverrides[$property.Name] = [string]$property.Value
+        }
+    }
+    $asset = [string](Get-OptionalProperty -Object $request -Name 'assetDirectory' -Default '')
+    Invoke-OverlayPreview -Path ([string]$request.configPath) -AssetDirectory $asset -OutputPath $output -Width ([int]$request.width) -Height ([int]$request.height) -Overrides $requestOverrides
+}
+
+function Invoke-OverlayPreviewServer {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Directory,
+
+        [Parameter(Mandatory = $false)]
+        [int]$ParentId = 0
+    )
+
+    # Serves the app's designer, so PowerShell, System.Drawing, system values and the scaled
+    # background are loaded once instead of for every edit. The app writes request.json into
+    # its own temp folder; each answer goes to response_<id>.txt, ending with
+    # "@@END <id> <0|1>". (Files, because Windows PowerShell does not read stdin when it is
+    # started by the app.) Like -PreviewOutput, this never changes the registry, the cache or
+    # the wallpaper. It stops when the folder is deleted, the app exits, or after 30 idle minutes.
+    $Directory = [System.IO.Path]::GetFullPath($Directory).TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
+        throw "Preview folder not found: $Directory"
+    }
+    $requestPath = Join-Path $Directory 'request.json'
+    $lastRequest = [DateTime]::UtcNow
+    $lastParentCheck = [DateTime]::MinValue
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+    while ($true) {
+        $now = [DateTime]::UtcNow
+        if (($now - $lastParentCheck).TotalSeconds -ge 1) {
+            $lastParentCheck = $now
+            if (-not [System.IO.Directory]::Exists($Directory)) { break }
+            if ($ParentId -gt 0) {
+                try { [System.Diagnostics.Process]::GetProcessById($ParentId).Dispose() }
+                catch { break }
+            }
+            if (($now - $lastRequest).TotalMinutes -ge 30) { break }
+        }
+
+        if (-not [System.IO.File]::Exists($requestPath)) {
+            # Answer quickly while someone is editing; poll gently when idle.
+            $delay = if (($now - $lastRequest).TotalSeconds -lt 10) { 15 } else { 150 }
+            Start-Sleep -Milliseconds $delay
+            continue
+        }
+
+        try {
+            $requestText = [System.IO.File]::ReadAllText($requestPath)
+            [System.IO.File]::Delete($requestPath)
+        }
+        catch {
+            # The app may still be replacing it; try again shortly.
+            Start-Sleep -Milliseconds 15
+            continue
+        }
+        $lastRequest = [DateTime]::UtcNow
+
+        $id = 0
+        if ($requestText -match '"id"\s*:\s*(\d{1,9})') { $id = [int]$Matches[1] }
+        $status = 0
+        $script:Warnings.Clear()
+        $captured = New-Object System.IO.StringWriter
+        $console = [Console]::Out
+        [Console]::SetOut($captured)
+        try {
+            Invoke-OverlayPreviewRequest -RequestText $requestText -Directory $Directory
+        }
+        catch {
+            Write-OverlayLog -Level ERROR -Message "Preview failed: $($_.Exception.Message)"
+            $status = 1
+        }
+        finally {
+            [Console]::SetOut($console)
+        }
+        $captured.WriteLine("@@END $id $status")
+
+        $responsePath = Join-Path $Directory ("response_$id.txt")
+        $temporary = "$responsePath.tmp"
+        [System.IO.File]::WriteAllText($temporary, $captured.ToString(), $utf8)
+        Move-Item -LiteralPath $temporary -Destination $responsePath -Force
+    }
+}
+
+###############################################################################
 # Main
 ###############################################################################
 
 try {
     Add-Type -AssemblyName System.Drawing
 
-    $ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
-    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-        throw "Config file not found: $ConfigPath"
-    }
-    if ((Get-Item -LiteralPath $ConfigPath).Length -gt 1MB) {
-        throw "Config file is larger than 1 MB: $ConfigPath"
-    }
-
-    $configText = [System.IO.File]::ReadAllText($ConfigPath)
-    $config = $configText | ConvertFrom-Json
-    Assert-OverlayConfig -Config $config
-
-    # Preview renders an unsaved config from a temp folder; the image stays in the profile folder.
-    $configDirectory = if ([string]::IsNullOrWhiteSpace($AssetDirectory)) {
-        Split-Path -Parent $ConfigPath
-    }
-    else {
-        [System.IO.Path]::GetFullPath($AssetDirectory)
-    }
-    $backgroundPath = $null
-    $imageName = Get-OptionalProperty -Object $config.background -Name 'image'
-    if ($null -ne $imageName) {
-        $backgroundPath = Join-Path $configDirectory $imageName
-        if (-not (Test-Path -LiteralPath $backgroundPath -PathType Leaf)) {
-            throw "Background image not found: $backgroundPath"
+    if ($Serve) {
+        if ([string]::IsNullOrWhiteSpace($ServeDirectory)) {
+            throw '-Serve needs -ServeDirectory.'
         }
+        Invoke-OverlayPreviewServer -Directory $ServeDirectory -ParentId $ParentProcessId
+        exit 0
     }
+
+    $overlayProfile = Read-OverlayProfile -Path $ConfigPath -AssetDirectory $AssetDirectory
+    $ConfigPath = $overlayProfile.Path
+    $configText = $overlayProfile.Text
+    $config = $overlayProfile.Config
+    $backgroundPath = $overlayProfile.BackgroundPath
 
     if ($ValidateOnly) {
         Write-OverlayLog -Level INFO -Message "Wallpaper overlay config is valid: $ConfigPath"
@@ -981,12 +1277,7 @@ try {
     }
 
     if ($script:IsPreview) {
-        $width = [Math]::Min([Math]::Max($PreviewWidth, 320), 7680)
-        $height = [Math]::Min([Math]::Max($PreviewHeight, 240), 4320)
-        $values = Resolve-OverlayField -Config $config -Overrides $overrides
-        $outputPath = [System.IO.Path]::GetFullPath($PreviewOutput)
-        Invoke-OverlayRender -Config $config -Values $values -BackgroundPath $backgroundPath -Width $width -Height $height -OutputPath $outputPath
-        Write-OverlayLog -Level INFO -Message "Preview written to $outputPath ($width x $height)"
+        Invoke-OverlayPreview -Path $ConfigPath -AssetDirectory $AssetDirectory -OutputPath $PreviewOutput -Width $PreviewWidth -Height $PreviewHeight -Overrides $overrides
         exit 0
     }
 
@@ -1013,6 +1304,7 @@ try {
         image    = $imageHash
         width    = $screen.Width
         height   = $screen.Height
+        taskbar  = $screen.TaskbarPixels
         values   = $values
     } | ConvertTo-Json -Compress -Depth 4
     $fingerprint = Get-TextSha256 -Text $fingerprintSource
@@ -1034,7 +1326,7 @@ try {
         }
     }
 
-    Invoke-OverlayRender -Config $config -Values $values -BackgroundPath $backgroundPath -Width $screen.Width -Height $screen.Height -OutputPath $outputPath
+    Invoke-OverlayRender -Config $config -Values $values -BackgroundPath $backgroundPath -Width $screen.Width -Height $screen.Height -TaskbarPixels $screen.TaskbarPixels -OutputPath $outputPath | Out-Null
     Invoke-WallpaperApply -Path $outputPath
 
     $state = [ordered]@{

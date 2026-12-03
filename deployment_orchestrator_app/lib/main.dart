@@ -4077,6 +4077,21 @@ class _DeploymentPageState extends State<DeploymentPage> {
           ],
         ),
         actions: [
+          // Labelled when there's room; an icon with a tooltip otherwise.
+          if (MediaQuery.sizeOf(context).width >= 900)
+            TextButton.icon(
+              key: const Key('appBarWallpaperDesignerButton'),
+              onPressed: _controlsLocked ? null : _openWallpaperDesigner,
+              icon: const Icon(Icons.wallpaper_outlined),
+              label: const Text('Wallpaper designer'),
+            )
+          else
+            IconButton(
+              key: const Key('appBarWallpaperDesignerButton'),
+              onPressed: _controlsLocked ? null : _openWallpaperDesigner,
+              tooltip: 'Wallpaper designer',
+              icon: const Icon(Icons.wallpaper_outlined),
+            ),
           IconButton(
             key: const Key('checkForUpdatesButton'),
             onPressed:

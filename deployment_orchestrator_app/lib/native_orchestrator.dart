@@ -94,6 +94,50 @@ class ProcessCommandExecutor implements CommandExecutor {
   }
 }
 
+/// A long-running child process, such as the Wallpaper Overlay preview
+/// server. Like [CommandExecutor], this lets tests replace the real process.
+abstract interface class BackgroundProcess {
+  Future<int> get exitCode;
+
+  void kill();
+}
+
+typedef BackgroundProcessStarter = Future<BackgroundProcess> Function(
+  String executable,
+  List<String> arguments, {
+  required String workingDirectory,
+});
+
+Future<BackgroundProcess> startBackgroundProcess(
+  String executable,
+  List<String> arguments, {
+  required String workingDirectory,
+}) async {
+  final process = await Process.start(
+    executable,
+    arguments,
+    workingDirectory: workingDirectory,
+    runInShell: false,
+  );
+  return _IoBackgroundProcess(process);
+}
+
+class _IoBackgroundProcess implements BackgroundProcess {
+  _IoBackgroundProcess(this._process) {
+    // Unread output can fill its pipe and stall the process.
+    _process.stdout.listen((_) {});
+    _process.stderr.listen((_) {});
+  }
+
+  final Process _process;
+
+  @override
+  Future<int> get exitCode => _process.exitCode;
+
+  @override
+  void kill() => _process.kill();
+}
+
 class DeploymentOptions {
   const DeploymentOptions({
     required this.audioRecall,

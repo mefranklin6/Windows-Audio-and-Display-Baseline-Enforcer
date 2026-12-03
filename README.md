@@ -27,7 +27,7 @@ Windows and users often change audio and display configuration in shared environ
 
 ### App-Based Deployment and Monitoring
 
-Use the included Windows App to deploy and monitor this project with minimal permissions, dependencies, and hassle. No SCCM, Intune, programming languages, or other device management systems are needed.
+Use the included Windows App on your admin workstation to deploy and monitor this project with minimal permissions, dependencies, and hassle. No SCCM, Intune, programming languages, or other device management systems are needed and no agents are installed.
 
 ![image of app](/images/app_image.png)
 
@@ -130,7 +130,7 @@ If you are installing multiple tools and running `Cleanup.ps1` last, continue to
 - After install, run `C:\ProgramData\CTS\run_display_config_save_profile.bat` on the target machine to capture a known-good display profile.
 - On future logins, the startup script recalls that saved display profile.
 
-### BGInfo Installer
+### BGInfo Installer (legacy)
 
 This installer deploys Sysinternals [BGInfo](https://learn.microsoft.com/en-us/sysinternals/downloads/bginfo) assets from the repo and configures startup execution.
 
@@ -140,7 +140,7 @@ It performs the following:
 2. Installs startup launcher `cts_bginfo_startup.bat` in the Windows Startup folder.
 3. Replaces the BGInfo config each run to keep the deployed profile current.
 
-#### BGInfo Usage
+#### BGInfo Usage (legacy)
 
 - Place the required BGInfo assets in a directory under `BGInfo`, then select that directory in the app.
 - That folder must contain exactly one [`BGInfo64.exe`](https://download.sysinternals.com/files/BGInfo.zip), exactly one `.bgi` file, and exactly one supported image file (`.jpg`, `.jpeg`, `.png`, `.bmp`, or `.gif`). You can keep multiple folders for different backgrounds and styles, but only the folder selected in the app is deployed.
@@ -150,78 +150,53 @@ It performs the following:
 
 ### Wallpaper Overlay Installer
 
-Wallpaper Overlay is the built-in replacement for BGInfo. It draws text over a background image (or a solid color) and sets the result as each user's wallpaper at login. It needs no third-party executable: the renderer is a single PowerShell script that uses only what ships with Windows PowerShell 5.1.
+Wallpaper Overlay writes information over the desktop wallpaper at login, such as who is logged in and the PC's asset or service tag. It's built into this system, so there's nothing extra to download: the renderer is a single PowerShell script that uses only what ships with Windows.
 
-Compared with BGInfo it adds:
+- Design your wallpaper in the app with a live preview. Drag text where you want it, resize it, type directly on the wallpaper, and see exactly what the target PCs will show.
+- Text can have an outline in a different color, so it stays readable over busy photos.
+- Each user's wallpaper is drawn once and only redrawn when something changes, so logins stay fast.
+- Layouts are plain JSON files that are easy to review and keep in source control.
 
-- **Text outlines.** Each line can have a different-color outline, so text stays readable over busy photos.
-- **A designer in the app**, with a live preview drawn by the same renderer the target computers run.
-- **Per-user caching.** The wallpaper is rendered once per user and redrawn only when something changes.
-- **A plain JSON layout** (`wallpaper_overlay.json`) that you can review, diff and keep in source control.
+It performs the following:
 
-`InstallWallpaperOverlay.ps1` performs the following:
-
-1. Validates the profile folder with the renderer itself.
-2. Copies the layout and its background image to `C:\ProgramData\CTS\WallpaperOverlay`, and the renderer to `C:\ProgramData\CTS\apply_wallpaper_overlay.ps1`.
-3. Installs the startup launcher `cts_wallpaper_startup.bat`, which `Cleanup.ps1` merges into the login sequence after display and audio recall.
-4. Removes a previous BGInfo deployment from the target, if there is one (see [Upgrading from BGInfo](#upgrading-from-bginfo)).
+1. Validates the layout folder.
+2. Copies the layout and background image to `C:\ProgramData\CTS\WallpaperOverlay`, and the renderer to `C:\ProgramData\CTS`.
+3. Installs startup launcher `cts_wallpaper_startup.bat` in the Windows Startup folder.
+4. Removes BGInfo from the target if it was previously deployed. See [Switching from BGInfo](docs/switching-from-bginfo.md).
 
 #### Wallpaper Overlay Usage
 
 1. In the app, open **Settings** and select the designer button next to **Wallpaper overlay folder**.
-2. Choose a background image or a solid color, add fields, and lay out text blocks. The preview updates as you type. Use **Test read on this PC** to check registry and built-in values.
-3. Select **Save** and choose a profile folder (for example under `WallpaperOverlay`, which is not tracked by git). The folder holds `wallpaper_overlay.json` and the background image.
+2. Choose a background image or a solid color, then add and arrange your text. Text placed at the bottom of the screen is kept above the taskbar, which is presumed to be at the bottom. Select the keyboard button in the designer to see all mouse and keyboard shortcuts.
+3. Select **Save** and choose a folder for the layout. Folders under `WallpaperOverlay` in the repo are not tracked by git.
 4. Turn on **Install Wallpaper Overlay** and deploy.
 
-A neutral starter profile is in [`examples/wallpaper_overlay`](examples/wallpaper_overlay/wallpaper_overlay.json). The installed app copies it to `%APPDATA%\Windows Audio and Display Baseline Enforcer Orchestrator\WallpaperOverlay\example`.
+A neutral starter layout is in [`examples/wallpaper_overlay`](examples/wallpaper_overlay/wallpaper_overlay.json). The installed app copies it to `%APPDATA%\Windows Audio and Display Baseline Enforcer Orchestrator\WallpaperOverlay\example`.
 
 #### Fields
 
-Text can include fields such as `{UserName}`. Each field reads one value on the target computer, in the signed-in user's session:
+Text can include fields such as `{UserName}` or `{ComputerName}`, which are filled in on each PC at login:
 
 | Source | What it reads |
 | --- | --- |
 | Built-in value | `UserName`, `UserDomain`, `UserUpn`, `ComputerName`, `MachineDomain`, `IPv4Address`, `OSCaption`, `OSBuild`, `BiosSerialNumber` (service tag / serial), `Manufacturer`, `Model`, `BootTime`, `RenderDate` |
-| Registry value | One value from `HKLM` or `HKCU`, opened read-only, in the 64-bit or 32-bit view. Useful for site-specific values such as an asset tag. |
+| Registry value | One value from `HKLM` or `HKCU`, read-only. Useful for site-specific values such as an asset tag. Paste a key from Registry Editor or browse for it. |
 | Environment variable | Any environment variable, such as `USERDNSDOMAIN` |
 
-Each field has optional text to show when the value is empty or missing.
+Each field can have fallback text to show when the value is missing. Use **Test read on this PC** in the designer to check your fields.
 
 #### How Wallpaper Overlay applies per user
 
-The renderer runs from the all-users Startup folder at every login, after display recall, so the screen resolution is already correct. It then:
+The renderer runs at every login after display recall, so the screen resolution is already correct. If nothing has changed since the user's last login, it exits without redrawing. Otherwise it draws a new wallpaper and applies it to all monitors.
 
-1. Resolves the fields and reads the primary screen's resolution.
-2. Computes a fingerprint of the layout, the background image, the resolved values, the resolution and the renderer version.
-3. If the fingerprint matches the user's last render and that render is still the wallpaper, it exits without drawing anything. Otherwise it draws a new image and sets it as the wallpaper in Fill mode, which also covers other monitors.
+Each user's wallpaper and log (`apply.log`) are stored in `%LOCALAPPDATA%\CTS\WallpaperOverlay`. They are kept out of `%TEMP%` so temp cleanup can't leave a black desktop.
 
-Renders and a log (`apply.log`) are kept in `%LOCALAPPDATA%\CTS\WallpaperOverlay` for each user. They are not kept in `%TEMP%`, so temp cleanup can't leave a black desktop. A new profile, a changed asset tag or a resolution change triggers a fresh render. A field such as `BootTime` or `RenderDate` changes regularly, so a layout that uses it is redrawn when its value changes.
+#### Wallpaper Overlay Security and Compatibility
 
-Other approaches were considered:
-
-- **Active Setup** runs once per user, but before display recall, so it can render at the wrong resolution. It also never refreshes when a value changes.
-- **A scheduled task** at logon needs remote task registration and doesn't fit the single ordered startup script.
-
-#### Wallpaper Overlay security and compatibility
-
-- The launcher is a `.bat` that runs `powershell.exe -ExecutionPolicy Bypass -File`, like the other recall scripts.
-- The layout is data only. Nothing in it is executed or evaluated. Registry access is read-only and limited to `HKLM` and `HKCU`. Built-in values come from a fixed list. The background must be a plain file name next to the layout.
-- Hashing uses the FIPS-compliant SHA-256 provider.
-- **AppLocker / WDAC:** if PowerShell runs in Constrained Language Mode, the renderer cannot draw. It logs an `ERROR` that names the script to allow, and changes nothing. Execution policy bypass does not affect this.
-- A Group Policy desktop wallpaper setting overrides the overlay; the renderer logs a warning when one is set.
-- **Uninstall** removes the startup launcher and `C:\ProgramData\CTS`. Each user's last render is left in place so their current wallpaper doesn't turn black.
-
-#### Upgrading from BGInfo
-
-PCs already deployed with BGInfo switch over with one deployment. BGInfo settings are not converted; build a new layout in the designer.
-
-1. Create and save a layout in the designer.
-2. Turn on **Install Wallpaper Overlay**. This turns off **Install BGInfo**.
-3. Deploy to the existing PCs. If audio and display are already set up, leave **Audio recall** and **Display recall** off. `Cleanup.ps1` always runs and keeps the existing recall steps.
-4. On each target, the installer removes `cts_bginfo_startup.bat`, `Bginfo64.exe`, the `.bgi` file, and the background image that the `.bgi` refers to. `Cleanup.ps1` replaces the BGInfo step in `av_config_recall.bat` with the overlay. Per-user leftovers such as `%TEMP%\BGInfo.bmp` are harmless and are replaced at each user's next login.
-5. Use the **Missing Wallpaper Overlay Deployment** monitoring filter to find PCs that still need the change.
-
-To roll back, turn on **Install BGInfo** and deploy again; `Cleanup.ps1` replaces the overlay step with BGInfo.
+- Layouts are data only. Nothing in them is executed. Registry access is read-only and limited to `HKLM` and `HKCU`.
+- **AppLocker / WDAC:** if PowerShell runs in Constrained Language Mode, the renderer can't draw. It logs an `ERROR` naming the script to allow and changes nothing.
+- A Group Policy desktop wallpaper setting overrides the overlay. The renderer logs a warning when one is set.
+- Uninstalling leaves each user's current wallpaper in place so their desktop doesn't turn black.
 
 ### Cleanup Script
 
@@ -232,14 +207,14 @@ The `SAVE_AV_SETTINGS.bat` file is placed on the Public Desktop, requires admin 
 #### Cleanup Results
 
 - Consolidates separate startup launchers into one ordered startup batch file.
-- Preserves display recall before audio recall, then BGInfo or Wallpaper Overlay.
-- Keeps only one of BGInfo and Wallpaper Overlay: the one installed in the current deployment replaces the other.
+- Preserves display recall before audio recall and BGInfo or Wallpaper Overlay execution.
+- Keeps either BGInfo or Wallpaper Overlay, never both. The one in the latest deployment is kept.
 - Removes the standalone `SAVE_AUDIO_SETTINGS.bat` desktop file when settings are consolidated into `SAVE_AV_SETTINGS.bat`.
 - Stores persistent recall-first launchers batch files and SAVE_AV_SETTINGS.bat in `C:\ProgramData\CTS`.
 
 ### Shortcut Installer Script
 
-Adds `Log Out` and `Reboot` shortcuts to the public desktop, which recall proper AV settings before proceeding. These shortcuts require all of the above scripts except the BGInfo and Wallpaper Overlay scripts to already be installed. The wallpaper is not redrawn before logout or reboot.
+Adds `Log Out` and `Reboot` shortcuts to the public desktop, which recall proper AV settings before proceeding. These shortcuts require all of the above scripts except the BGInfo and Wallpaper Overlay scripts to already be installed.
 
 ### Uninstall Script
 
@@ -306,11 +281,11 @@ For example, to deploy the project to remote computers, the app user essentially
 
 ## Release Changelog
 
-### Unreleased
+### v3.5.3
 
-- Add Wallpaper Overlay, a built-in replacement for Sysinternals BGInfo. Text can have a different-color outline, layouts are made in a new Wallpaper designer with a live preview, and the wallpaper is rendered once per user and refreshed only when something changes.
-- Deploying Wallpaper Overlay removes an existing BGInfo deployment from the target. BGInfo remains available as a legacy option; only one of the two can be enabled.
-- Monitoring reports Wallpaper Overlay status, with a new "Missing Wallpaper Overlay Deployment" filter.
+- Add Wallpaper Overlay, a built-in alternative to BGInfo with a visual designer, outlined text, and fast per-user logins
+- Deploying Wallpaper Overlay replaces an existing BGInfo deployment. BGInfo is still available.
+- Monitoring reports Wallpaper Overlay status, with a "Missing Wallpaper Overlay Deployment" filter
 
 ### v3.4.3
 

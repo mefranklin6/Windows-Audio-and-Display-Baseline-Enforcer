@@ -5,8 +5,10 @@
 // it can be unit tested. The validation rules must match
 // installer_scripts/local_scripts/apply_wallpaper_overlay.ps1.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'native_orchestrator.dart';
 
@@ -49,7 +51,35 @@ const wallpaperOverlayAnchors = <String, String>{
   'bottomLeft': 'Bottom left',
   'bottomCenter': 'Bottom center',
   'bottomRight': 'Bottom right',
+  wallpaperOverlayCustomAnchor: 'Custom (placed by dragging)',
 };
+
+/// A block placed freely in the preview rather than at one of the nine
+/// positions. Its offsets are the point where the block's top meets its left
+/// edge, center or right edge (following the line alignment), in percent of
+/// the screen from the top-left corner.
+const wallpaperOverlayCustomAnchor = 'custom';
+
+/// Fonts installed with every Windows 10 and 11 PC, so a layout that uses
+/// them looks the same on every target. Other installed fonts also work.
+const wallpaperOverlayStandardFonts = <String>[
+  'Segoe UI',
+  'Segoe UI Semibold',
+  'Segoe UI Light',
+  'Arial',
+  'Arial Black',
+  'Bahnschrift',
+  'Calibri',
+  'Cambria',
+  'Consolas',
+  'Courier New',
+  'Georgia',
+  'Impact',
+  'Tahoma',
+  'Times New Roman',
+  'Trebuchet MS',
+  'Verdana',
+];
 
 const wallpaperOverlayAlignments = <String, String>{
   'left': 'Left',
@@ -631,6 +661,294 @@ Future<String> importWallpaperOverlayImage(
 // Renderer bridge
 ///////////////////////////////////////////////////////////////////////////////
 
+///////////////////////////////////////////////////////////////////////////////
+// Registry paths and browsing (on this PC, read-only)
+///////////////////////////////////////////////////////////////////////////////
+
+const _hiveNames = <String, String>{
+  'HKLM': 'HKLM',
+  'HKEY_LOCAL_MACHINE': 'HKLM',
+  'HKCU': 'HKCU',
+  'HKEY_CURRENT_USER': 'HKCU',
+};
+
+const _otherHives = {
+  'HKCR',
+  'HKEY_CLASSES_ROOT',
+  'HKU',
+  'HKEY_USERS',
+  'HKCC',
+  'HKEY_CURRENT_CONFIG',
+};
+
+/// The full name Registry Editor shows for [hive] ("HKLM" or "HKCU").
+String registryHiveLongName(String hive) =>
+    hive == 'HKCU' ? 'HKEY_CURRENT_USER' : 'HKEY_LOCAL_MACHINE';
+
+/// A registry key as Registry Editor's address bar shows it.
+String formatRegistryKeyPath(String hive, String path) {
+  final trimmed = path.trim().replaceAll(RegExp(r'^\\+|\\+$'), '');
+  final root = registryHiveLongName(hive);
+  return trimmed.isEmpty ? root : '$root\\$trimmed';
+}
+
+/// The result of reading a key path typed or pasted by an admin.
+class RegistryKeyPath {
+  const RegistryKeyPath({this.hive, this.path = '', this.error});
+
+  /// "HKLM" or "HKCU", or null if the text names no hive (keep the current).
+  final String? hive;
+  final String path;
+  final String? error;
+}
+
+/// Accepts the forms admins copy from tools: Registry Editor's address bar
+/// (`Computer\HKEY_LOCAL_MACHINE\SOFTWARE\Contoso`), short names
+/// (`HKLM\SOFTWARE\Contoso`), PowerShell drives (`HKLM:\SOFTWARE\Contoso`),
+/// and `Registry::` provider paths. Text without a hive is a path within the
+/// current hive.
+RegistryKeyPath parseRegistryKeyPath(String text) {
+  var rest = text.trim().replaceAll('/', r'\');
+  rest = rest.replaceFirst(
+    RegExp(
+      r'^(Microsoft\.PowerShell\.Core\\)?Registry::',
+      caseSensitive: false,
+    ),
+    '',
+  );
+  rest = rest.replaceFirst(RegExp(r'^Computer\\', caseSensitive: false), '');
+  if (rest.toLowerCase() == 'computer') rest = '';
+  final first = rest.split(r'\').first;
+  final root = first.endsWith(':')
+      ? first.substring(0, first.length - 1).toUpperCase()
+      : first.toUpperCase();
+  String? hive;
+  if (_hiveNames.containsKey(root)) {
+    hive = _hiveNames[root];
+    rest = rest.substring(first.length);
+  } else if (_otherHives.contains(root)) {
+    return RegistryKeyPath(
+      error:
+          'Only HKEY_LOCAL_MACHINE and HKEY_CURRENT_USER can be read, not '
+          '$root.',
+    );
+  }
+  final path = rest
+      .replaceAll(RegExp(r'\\{2,}'), r'\')
+      .replaceAll(RegExp(r'^\\+|\\+$'), '');
+  return RegistryKeyPath(hive: hive, path: path);
+}
+
+class RegistryValueEntry {
+  const RegistryValueEntry({
+    required this.name,
+    required this.type,
+    required this.data,
+  });
+
+  /// Empty for the key's (Default) value.
+  final String name;
+  final String type;
+  final String data;
+
+  String get displayName => name.isEmpty ? '(Default)' : name;
+}
+
+class RegistryKeyListing {
+  const RegistryKeyListing({
+    this.subkeys = const [],
+    this.values = const [],
+    this.error,
+  });
+
+  /// Subkey names (not full paths), sorted.
+  final List<String> subkeys;
+  final List<RegistryValueEntry> values;
+  final String? error;
+}
+
+final _regValueLine = RegExp(r'^    (.*?)    (REG_[A-Z0-9_]+)(?:    (.*))?$');
+
+/// Reads `reg.exe query <key>` output for [keyPath] (in Registry Editor form).
+RegistryKeyListing parseRegQueryOutput(String stdout, String keyPath) {
+  final subkeys = <String>[];
+  final values = <RegistryValueEntry>[];
+  final prefix = '${keyPath.toLowerCase()}\\';
+  for (final raw in const LineSplitter().convert(stdout)) {
+    final value = _regValueLine.firstMatch(raw);
+    if (value != null) {
+      final name = value[1]!;
+      values.add(
+        RegistryValueEntry(
+          name: name == '(Default)' ? '' : name,
+          type: value[2]!,
+          data: value[3] ?? '',
+        ),
+      );
+      continue;
+    }
+    final line = raw.trim();
+    if (line.toLowerCase().startsWith(prefix)) {
+      final name = line.substring(prefix.length);
+      if (name.isNotEmpty && !name.contains(r'\')) subkeys.add(name);
+    }
+  }
+  subkeys.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+  values.sort((a, b) {
+    if (a.name.isEmpty) return -1;
+    if (b.name.isEmpty) return 1;
+    return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+  });
+  return RegistryKeyListing(subkeys: subkeys, values: values);
+}
+
+/// Lists one registry key on this PC with `reg.exe query`, which only reads.
+Future<RegistryKeyListing> queryRegistryKey(
+  CommandExecutor executor, {
+  required String hive,
+  required String path,
+  int view = 64,
+}) async {
+  final keyPath = formatRegistryKeyPath(hive, path);
+  final CommandResult result;
+  try {
+    result = await executor.run('reg.exe', [
+      'query',
+      keyPath,
+      view == 32 ? '/reg:32' : '/reg:64',
+    ], workingDirectory: Directory.systemTemp.path);
+  } on ProcessException catch (error) {
+    return RegistryKeyListing(
+      error: 'reg.exe could not start: ${error.message}',
+    );
+  }
+  if (result.exitCode != 0) {
+    final message = '${result.stderr}\n${result.stdout}'
+        .split(RegExp(r'[\r\n]+'))
+        .map((line) => line.trim().replaceFirst(RegExp(r'^ERROR:\s*'), ''))
+        .firstWhere((line) => line.isNotEmpty, orElse: () => '');
+    return RegistryKeyListing(
+      error: message.isEmpty ? 'The key could not be read.' : message,
+    );
+  }
+  return parseRegQueryOutput(result.stdout, keyPath);
+}
+
+/// Where the renderer drew one text block, in pixels of the rendered image.
+class OverlayBlockBounds {
+  const OverlayBlockBounds({
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+  });
+
+  final double left;
+  final double top;
+  final double width;
+  final double height;
+
+  double get right => left + width;
+  double get bottom => top + height;
+
+  OverlayBlockBounds translate(double dx, double dy) => OverlayBlockBounds(
+    left: left + dx,
+    top: top + dy,
+    width: width,
+    height: height,
+  );
+
+  @override
+  String toString() => 'OverlayBlockBounds($left, $top, $width x $height)';
+}
+
+/// Rounds an offset so saved layouts stay readable (0.01% is under a pixel
+/// even at 8K).
+double _roundOffset(double value) =>
+    (value.clamp(-100.0, 100.0) * 100).roundToDouble() / 100;
+
+/// The part of the screen's height the taskbar covers, as the renderer
+/// presumes it for previews: at the bottom, 48 pixels on a 1080-pixel screen
+/// (Windows 11 at 100% scaling). Must match apply_wallpaper_overlay.ps1.
+const wallpaperOverlayTaskbarFraction = 48 / 1080;
+
+/// Sets [block]'s offsets so the renderer places its box with the top-left
+/// corner at ([left], [top]) on a [screenWidth] x [screenHeight] screen.
+/// [width] and [height] are the box size.
+///
+/// With [custom] set, the block becomes a custom (freely placed) block and is
+/// no longer tied to an edge or the center. Otherwise the anchor is kept and
+/// only the offsets change.
+void placeOverlayBlock(
+  OverlayTextBlock block, {
+  required double left,
+  required double top,
+  required double width,
+  required double height,
+  required double screenWidth,
+  required double screenHeight,
+  bool custom = false,
+}) {
+  if (custom) block.anchor = wallpaperOverlayCustomAnchor;
+  final anchor = block.anchor;
+  if (anchor == wallpaperOverlayCustomAnchor) {
+    final factor = switch (block.align) {
+      'right' => 1.0,
+      'center' => 0.5,
+      _ => 0.0,
+    };
+    block.offsetX = _roundOffset((left + factor * width) / screenWidth * 100);
+    block.offsetY = _roundOffset(top / screenHeight * 100);
+    return;
+  }
+  final double x;
+  if (anchor.endsWith('Left')) {
+    x = left;
+  } else if (anchor.endsWith('Right')) {
+    x = screenWidth - left - width;
+  } else {
+    x = left - (screenWidth - width) / 2;
+  }
+  final double y;
+  if (anchor.startsWith('top')) {
+    y = top;
+  } else if (anchor.startsWith('bottom')) {
+    // Bottom positions are measured from the top of the taskbar.
+    y = screenHeight * (1 - wallpaperOverlayTaskbarFraction) - top - height;
+  } else {
+    y = top - (screenHeight - height) / 2;
+  }
+  block.offsetX = _roundOffset(x / screenWidth * 100);
+  block.offsetY = _roundOffset(y / screenHeight * 100);
+}
+
+/// The scale factors [scaleOverlayBlock] accepts for [block], so every line
+/// stays within the allowed font sizes (0.5% to 50%).
+({double min, double max}) overlayBlockScaleLimits(OverlayTextBlock block) {
+  var min = 0.0;
+  var max = double.infinity;
+  for (final line in block.lines) {
+    if (line.size <= 0) continue;
+    min = math.max(min, 0.5 / line.size);
+    max = math.min(max, 50 / line.size);
+  }
+  if (max == double.infinity) max = 1;
+  return (min: math.min(min, 1), max: math.max(max, 1));
+}
+
+/// Scales every line's font size and outline width in [block] by [factor],
+/// clamped to [overlayBlockScaleLimits]. Returns the factor actually used.
+double scaleOverlayBlock(OverlayTextBlock block, double factor) {
+  final limits = overlayBlockScaleLimits(block);
+  final used = factor.clamp(limits.min, limits.max);
+  for (final line in block.lines) {
+    line.size = ((line.size * used).clamp(0.5, 50) * 100).roundToDouble() / 100;
+    line.outlineWidth =
+        ((line.outlineWidth * used).clamp(0, 20) * 10).roundToDouble() / 10;
+  }
+  return used;
+}
+
 class WallpaperRenderResult {
   const WallpaperRenderResult({
     required this.success,
@@ -638,6 +956,7 @@ class WallpaperRenderResult {
     this.warnings = const [],
     this.errors = const [],
     this.values = const {},
+    this.blockBounds = const [],
   });
 
   final bool success;
@@ -647,23 +966,227 @@ class WallpaperRenderResult {
 
   /// Resolved field values (only for [WallpaperOverlayRenderer.resolveFields]).
   final Map<String, String> values;
+
+  /// Where each text block was drawn, in config order (previews only). Empty
+  /// if the renderer did not report a layout.
+  final List<OverlayBlockBounds> blockBounds;
+}
+
+/// Reads the block layout JSON the renderer prints as its last stdout line in
+/// preview mode.
+List<OverlayBlockBounds> parseWallpaperPreviewLayout(String stdout) {
+  for (final line in stdout.split(RegExp(r'[\r\n]+')).reversed) {
+    final trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! Map || decoded['blocks'] is! List) continue;
+      final bounds = <OverlayBlockBounds>[];
+      for (final entry in decoded['blocks'] as List) {
+        if (entry is! Map) return const [];
+        double read(String key) {
+          final value = entry[key];
+          if (value is! num || !value.isFinite) {
+            throw const FormatException('Invalid block layout value.');
+          }
+          return value.toDouble();
+        }
+
+        bounds.add(
+          OverlayBlockBounds(
+            left: read('left'),
+            top: read('top'),
+            width: read('width'),
+            height: read('height'),
+          ),
+        );
+      }
+      return bounds;
+    } on FormatException {
+      return const [];
+    }
+  }
+  return const [];
+}
+
+/// JSON with every non-ASCII character escaped, so a request line survives
+/// any console code page.
+String _asciiJson(Object? value) => jsonEncode(value).replaceAllMapped(
+  RegExp(r'[^\x00-\x7F]'),
+  (match) => match[0]!.codeUnits
+      .map((unit) => '\\u${unit.toRadixString(16).padLeft(4, '0')}')
+      .join(),
+);
+
+/// Talks to `apply_wallpaper_overlay.ps1 -Serve` through files in the
+/// renderer's own temp folder: the app writes `request.json`, and the server
+/// answers in `response_<id>.txt`, ending with `@@END <id> <status>`.
+/// (Windows PowerShell does not read stdin when the app starts it.)
+class WallpaperPreviewServerClient {
+  WallpaperPreviewServerClient(
+    this.process,
+    this.directory, {
+    this.pollInterval = const Duration(milliseconds: 10),
+  }) {
+    unawaited(process.exitCode.then((_) => stopped = true));
+  }
+
+  final BackgroundProcess process;
+  final Directory directory;
+  final Duration pollInterval;
+  bool stopped = false;
+
+  static final _endPattern = RegExp(r'^@@END (\d+) (\d+)\s*$', multiLine: true);
+
+  String _path(String name) =>
+      '${directory.path}${Platform.pathSeparator}$name';
+
+  /// Sends one request and waits for its answer. The result's exit code is -1
+  /// if the server stopped first. Throws [TimeoutException] after [timeout].
+  Future<CommandResult> request(
+    int id,
+    Map<String, Object?> body,
+    Duration timeout,
+  ) async {
+    final response = File(_path('response_$id.txt'));
+    final temporary = File(_path('request.json.tmp'));
+    await temporary.writeAsString(_asciiJson({'id': id, ...body}), flush: true);
+    // A rename is atomic, so the server never reads half a request.
+    await temporary.rename(_path('request.json'));
+    final watch = Stopwatch()..start();
+    while (true) {
+      if (await response.exists()) {
+        final text = await response.readAsString();
+        try {
+          await response.delete();
+        } on FileSystemException {
+          // Removed with the folder later.
+        }
+        final end = _endPattern.allMatches(text).lastOrNull;
+        if (end == null || int.parse(end[1]!) != id) {
+          return CommandResult(
+            exitCode: 1,
+            stdout: text,
+            stderr: 'The preview answer was incomplete.',
+          );
+        }
+        return CommandResult(
+          exitCode: int.parse(end[2]!),
+          stdout: text.substring(0, end.start),
+        );
+      }
+      if (stopped) {
+        return const CommandResult(
+          exitCode: -1,
+          stderr: 'The preview process stopped.',
+        );
+      }
+      if (watch.elapsed > timeout) {
+        throw TimeoutException('The preview took too long.', timeout);
+      }
+      await Future<void>.delayed(pollInterval);
+    }
+  }
+
+  void stop() {
+    stopped = true;
+    process.kill();
+  }
 }
 
 /// Runs apply_wallpaper_overlay.ps1 in its read-only modes (preview and
 /// field resolution). It never changes the wallpaper on this computer.
+///
+/// Previews go to a long-running `-Serve` process when [processStarter] is
+/// set, which avoids starting PowerShell for every edit. If that process
+/// cannot start or stops, previews fall back to one process per render
+/// through [executor]. When only an [executor] is passed (as tests do), every
+/// preview uses it.
 class WallpaperOverlayRenderer {
   WallpaperOverlayRenderer({
     required this.projectRoot,
     CommandExecutor? executor,
     this.workDirectory,
-  }) : executor = executor ?? ProcessCommandExecutor();
+    BackgroundProcessStarter? processStarter,
+    this.serverTimeout = const Duration(seconds: 60),
+  }) : executor = executor ?? ProcessCommandExecutor(),
+       processStarter =
+           processStarter ?? (executor == null ? startBackgroundProcess : null);
 
   final String projectRoot;
   final CommandExecutor executor;
+  final BackgroundProcessStarter? processStarter;
+  final Duration serverTimeout;
 
   /// Temp folder for preview files; created on first use.
   Directory? workDirectory;
   int _renderCount = 0;
+  WallpaperPreviewServerClient? _server;
+  int _serverFailures = 0;
+
+  /// After this many failed starts, previews use one process per render.
+  static const _maxServerFailures = 2;
+
+  static const _powerShellArguments = [
+    '-NoLogo',
+    '-NoProfile',
+    '-NonInteractive',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+  ];
+
+  Future<WallpaperPreviewServerClient?> _previewServer(Directory work) async {
+    final starter = processStarter;
+    if (starter == null || _serverFailures >= _maxServerFailures) return null;
+    final existing = _server;
+    if (existing != null && !existing.stopped) return existing;
+    try {
+      final process = await starter('powershell.exe', [
+        ..._powerShellArguments,
+        scriptPath,
+        '-Serve',
+        '-ServeDirectory',
+        work.path,
+        '-ParentProcessId',
+        '$pid',
+      ], workingDirectory: projectRoot);
+      return _server = WallpaperPreviewServerClient(process, work);
+    } on ProcessException {
+      _serverFailures = _maxServerFailures;
+      return null;
+    }
+  }
+
+  /// Renders through the preview server, or returns null if it is not
+  /// available so the caller can start a one-off process instead.
+  Future<CommandResult?> _renderWithServer(
+    Directory work,
+    Map<String, Object?> body,
+  ) async {
+    final server = await _previewServer(work);
+    if (server == null) return null;
+    try {
+      final result = await server.request(_renderCount, body, serverTimeout);
+      if (result.exitCode == -1) {
+        // It stopped (for example, blocked by application control). Start a
+        // new one next time, up to the failure limit.
+        _serverFailures++;
+        server.stop();
+        _server = null;
+        return null;
+      }
+      _serverFailures = 0;
+      return result;
+    } on TimeoutException {
+      server.stop();
+      _server = null;
+      return const CommandResult(
+        exitCode: -1,
+        stderr: 'The preview took too long and was stopped.',
+      );
+    }
+  }
 
   String get scriptPath =>
       '$projectRoot${Platform.pathSeparator}$wallpaperOverlayRendererScript';
@@ -684,28 +1207,39 @@ class WallpaperOverlayRenderer {
   }) async {
     final work = await _work();
     final configPath = await _writeConfig(work, config);
-    final samplePath = await _writeSamples(work, sampleValues);
     final previous = _renderCount;
+    // BMP is several times faster to write than PNG, which matters at 4K.
     final output =
-        '${work.path}${Platform.pathSeparator}preview_${++_renderCount}.png';
-    final completed = await _run([
-      '-ConfigPath',
-      configPath,
-      '-AssetDirectory',
-      assetDirectory,
-      '-PreviewOutput',
-      output,
-      '-PreviewWidth',
-      '$width',
-      '-PreviewHeight',
-      '$height',
-      if (samplePath != null) ...['-SampleValuesPath', samplePath],
-    ]);
+        '${work.path}${Platform.pathSeparator}preview_${++_renderCount}.bmp';
+    var completed = await _renderWithServer(work, {
+      'configPath': configPath,
+      'assetDirectory': assetDirectory,
+      'output': output,
+      'width': width,
+      'height': height,
+      'samples': sampleValues,
+    });
+    if (completed == null) {
+      final samplePath = await _writeSamples(work, sampleValues);
+      completed = await _run([
+        '-ConfigPath',
+        configPath,
+        '-AssetDirectory',
+        assetDirectory,
+        '-PreviewOutput',
+        output,
+        '-PreviewWidth',
+        '$width',
+        '-PreviewHeight',
+        '$height',
+        if (samplePath != null) ...['-SampleValuesPath', samplePath],
+      ]);
+    }
     final parsed = _parse(completed);
     final success = completed.exitCode == 0 && await File(output).exists();
     // Keep only the newest preview file.
     final old = File(
-      '${work.path}${Platform.pathSeparator}preview_$previous.png',
+      '${work.path}${Platform.pathSeparator}preview_$previous.bmp',
     );
     if (previous > 0 && await old.exists()) {
       try {
@@ -717,6 +1251,9 @@ class WallpaperOverlayRenderer {
     return WallpaperRenderResult(
       success: success,
       imagePath: success ? output : null,
+      blockBounds: success
+          ? parseWallpaperPreviewLayout(completed.stdout)
+          : const [],
       warnings: parsed.warnings,
       errors: success || parsed.errors.isNotEmpty
           ? parsed.errors
@@ -766,8 +1303,10 @@ class WallpaperOverlayRenderer {
     );
   }
 
-  /// Removes the temp folder used for previews.
+  /// Stops the preview server and removes the temp folder used for previews.
   Future<void> dispose() async {
+    _server?.stop();
+    _server = null;
     final work = workDirectory;
     workDirectory = null;
     if (work != null && await work.exists()) {
@@ -801,12 +1340,7 @@ class WallpaperOverlayRenderer {
   Future<CommandResult> _run(List<String> scriptArguments) async {
     try {
       return await executor.run('powershell.exe', [
-        '-NoLogo',
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
+        ..._powerShellArguments,
         scriptPath,
         ...scriptArguments,
       ], workingDirectory: projectRoot);
