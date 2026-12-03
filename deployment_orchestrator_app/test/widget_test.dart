@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -140,6 +140,28 @@ class FakeRendererExecutor implements CommandExecutor {
       );
     }
     return const CommandResult(exitCode: 0);
+  }
+}
+
+/// Removes a designer test's temp folder. A preview read can still be in
+/// flight when the test ends, holding the image file open; its steps run on
+/// the test's fake clock, so pump between attempts to let it finish and close
+/// the file.
+Future<void> _deleteWorkFolder(WidgetTester tester, Directory work) async {
+  await tester.pumpWidget(const SizedBox.shrink());
+  for (var attempt = 0; ; attempt++) {
+    final error = await tester.runAsync(() async {
+      try {
+        if (await work.exists()) await work.delete(recursive: true);
+        return null;
+      } on FileSystemException catch (error) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        return error;
+      }
+    });
+    if (error == null) return;
+    if (attempt >= 40) throw error;
+    await tester.pump(const Duration(milliseconds: 50));
   }
 }
 
@@ -1515,7 +1537,7 @@ void main() {
     final work = await tester.runAsync(
       () => Directory.systemTemp.createTemp('designer-test-'),
     );
-    addTearDown(() => tester.runAsync(() => work!.delete(recursive: true)));
+    addTearDown(() => _deleteWorkFolder(tester, work!));
 
     await tester.pumpWidget(
       MaterialApp(
@@ -1592,7 +1614,7 @@ void main() {
     final work = await tester.runAsync(
       () => Directory.systemTemp.createTemp('designer-drag-test-'),
     );
-    addTearDown(() => tester.runAsync(() => work!.delete(recursive: true)));
+    addTearDown(() => _deleteWorkFolder(tester, work!));
 
     await tester.pumpWidget(
       MaterialApp(
@@ -1745,7 +1767,7 @@ void main() {
     final work = await tester.runAsync(
       () => Directory.systemTemp.createTemp('designer-narrow-test-'),
     );
-    addTearDown(() => tester.runAsync(() => work!.delete(recursive: true)));
+    addTearDown(() => _deleteWorkFolder(tester, work!));
     await tester.pumpWidget(
       MaterialApp(
         home: WallpaperDesignerPage(
@@ -1797,7 +1819,7 @@ void main() {
     final work = await tester.runAsync(
       () => Directory.systemTemp.createTemp('designer-ux-test-'),
     );
-    addTearDown(() => tester.runAsync(() => work!.delete(recursive: true)));
+    addTearDown(() => _deleteWorkFolder(tester, work!));
     await tester.pumpWidget(
       MaterialApp(
         home: WallpaperDesignerPage(
@@ -1906,7 +1928,7 @@ void main() {
     final work = await tester.runAsync(
       () => Directory.systemTemp.createTemp('designer-color-test-'),
     );
-    addTearDown(() => tester.runAsync(() => work!.delete(recursive: true)));
+    addTearDown(() => _deleteWorkFolder(tester, work!));
     await tester.pumpWidget(
       MaterialApp(
         home: WallpaperDesignerPage(
@@ -2054,7 +2076,7 @@ void main() {
     final work = await tester.runAsync(
       () => Directory.systemTemp.createTemp('designer-order-test-'),
     );
-    addTearDown(() => tester.runAsync(() => work!.delete(recursive: true)));
+    addTearDown(() => _deleteWorkFolder(tester, work!));
     await tester.pumpWidget(
       MaterialApp(
         home: WallpaperDesignerPage(
@@ -2126,7 +2148,7 @@ void main() {
     final work = await tester.runAsync(
       () => Directory.systemTemp.createTemp('designer-edit-test-'),
     );
-    addTearDown(() => tester.runAsync(() => work!.delete(recursive: true)));
+    addTearDown(() => _deleteWorkFolder(tester, work!));
     await tester.pumpWidget(
       MaterialApp(
         home: WallpaperDesignerPage(

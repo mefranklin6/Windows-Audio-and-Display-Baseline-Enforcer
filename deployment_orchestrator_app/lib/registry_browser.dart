@@ -2,7 +2,7 @@
 // Wallpaper Overlay field. It reads this PC's registry with `reg.exe query`,
 // which never changes anything.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'native_orchestrator.dart';
 import 'wallpaper_overlay.dart';
