@@ -153,7 +153,7 @@ It performs the following:
 Wallpaper Overlay writes information over the desktop wallpaper at login, such as who is logged in and the PC's asset or service tag. It's built into this system, so there's nothing extra to download: the renderer is a single PowerShell script that uses only what ships with Windows.
 
 - Design your wallpaper in the app with a live preview. Drag text where you want it, resize it, type directly on the wallpaper, and see exactly what the target PCs will show.
-- Text can have an outline in a different color, so it stays readable over busy photos.
+- Text stays readable over busy photos: give it an outline, softly blur the picture behind it, or put it on a see-through box.
 - Each user's wallpaper is drawn once and only redrawn when something changes, so logins stay fast.
 - Layouts are plain JSON files that are easy to review and keep in source control.
 

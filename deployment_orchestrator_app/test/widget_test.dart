@@ -2004,6 +2004,36 @@ void main() {
     await tester.tap(find.byKey(const Key('colorPickerApply')));
     await settle();
     expect(find.text('#80FF0000'), findsOneWidget);
+
+    // Readability: blur behind the text, and a box with its own opacity.
+    final blur = find.byKey(const Key('blockBlur-0'));
+    await tester.ensureVisible(blur);
+    await tester.pump();
+    expect(tester.widget<Slider>(blur).value, 0);
+    tester.widget<Slider>(blur).onChanged!(60);
+    await tester.pump();
+    expect(tester.widget<Slider>(blur).value, 60);
+    expect(find.byKey(const Key('blockBoxOpacity-0')), findsNothing);
+    final box = find.byKey(const Key('blockBox-0'));
+    await tester.ensureVisible(box);
+    await tester.tap(box);
+    await tester.pump();
+    final opacity = find.byKey(const Key('blockBoxOpacity-0'));
+    expect(tester.widget<Slider>(opacity).value, 50);
+    expect(find.text('Box color'), findsWidgets);
+    tester.widget<Slider>(opacity).onChanged!(75);
+    await tester.pump();
+    expect(tester.widget<Slider>(opacity).value, 75);
+    // Each setting is its own Undo step.
+    await tester.tap(find.byKey(const Key('designerUndoButton')));
+    await tester.pump();
+    expect(tester.widget<Slider>(opacity).value, 50);
+    await tester.tap(find.byKey(const Key('designerUndoButton')));
+    await tester.pump();
+    expect(opacity, findsNothing);
+    await tester.tap(find.byKey(const Key('designerUndoButton')));
+    await tester.pump();
+    expect(tester.widget<Slider>(blur).value, 0);
     await tester.pump(const Duration(milliseconds: 800));
     expect(tester.takeException(), isNull);
   });

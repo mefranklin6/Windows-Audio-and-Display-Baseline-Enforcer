@@ -77,12 +77,17 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$script:RendererVersion = '1.2.0'
+$script:RendererVersion = '1.3.0'
 $script:SchemaVersion = 1
 $script:ReferenceHeight = 1080.0
 # The taskbar is presumed to be at the bottom of the screen, at the Windows 11 default
 # height of 48 pixels at 100% scaling. Bottom positions are measured from its top edge.
 $script:TaskbarHeight = 48.0
+# Text block backdrops (blur and box), as fractions of the screen height: the margin
+# around the text, the corner radius, and how far the blur fades in and out.
+$script:BackdropMargin = 0.012
+$script:BackdropCorner = 0.008
+$script:BackdropFeather = 0.012
 $script:IsPreview = $Serve -or -not [string]::IsNullOrWhiteSpace($PreviewOutput)
 $script:LogPath = $null
 $script:Warnings = New-Object System.Collections.Generic.List[string]
@@ -335,8 +340,19 @@ function Assert-OverlayConfig {
         if (-not (Test-NumberInRange -Value (Get-OptionalProperty -Object $block -Name 'lineSpacing' -Default 1.0) -Minimum 0.5 -Maximum 3)) {
             $problems.Add("$label.lineSpacing must be a number from 0.5 to 3.")
         }
+        # Readability backdrop: a soft blur of the picture behind the text, and/or a box.
+        if (-not (Test-NumberInRange -Value (Get-OptionalProperty -Object $block -Name 'blur' -Default 0) -Minimum 0 -Maximum 100)) {
+            $problems.Add("$label.blur must be a number from 0 to 100.")
+        }
+        $boxColor = Get-OptionalProperty -Object $block -Name 'boxColor'
+        if ($null -ne $boxColor -and -not ($boxColor -is [string] -and $boxColor -match '^#[0-9A-Fa-f]{6}$')) {
+            $problems.Add("$label.boxColor must be #RRGGBB.")
+        }
+        if (-not (Test-NumberInRange -Value (Get-OptionalProperty -Object $block -Name 'boxOpacity' -Default 50) -Minimum 0 -Maximum 100)) {
+            $problems.Add("$label.boxOpacity must be a number from 0 to 100.")
+        }
 
-        $lines = @(Get-OptionalProperty -Object $block -Name 'lines' -Default @())
+        $lines =@(Get-OptionalProperty -Object $block -Name 'lines' -Default @())
         if ($lines.Count -eq 0 -or $lines.Count -gt 64) {
             $problems.Add("$label must have from 1 to 64 lines.")
         }
@@ -752,6 +768,238 @@ function Get-ScaledBackground {
     return $bitmap
 }
 
+function Import-BackdropHelper {
+    if ('CtsWallpaperOverlay.Backdrop' -as [type]) { return }
+    # Fixed code, compiled once per process. Nothing from the layout is compiled or run.
+    Add-Type -ReferencedAssemblies 'System.Drawing' -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
+namespace CtsWallpaperOverlay
+{
+    public static class Backdrop
+    {
+        // Blurs the picture behind a rounded box. Over `feather` pixels across the box's
+        // edge, the blur fades in from none just outside the box to full strength inside it.
+        public static void SoftBlur(Bitmap bitmap, RectangleF box, float cornerRadius, int radius, float feather)
+        {
+            if (radius < 1 || box.Width <= 0 || box.Height <= 0) { return; }
+            int pad = (int)Math.Ceiling(feather) + radius * 3 + 2;
+            Rectangle area = Rectangle.FromLTRB(
+                (int)Math.Floor(box.Left) - pad, (int)Math.Floor(box.Top) - pad,
+                (int)Math.Ceiling(box.Right) + pad, (int)Math.Ceiling(box.Bottom) + pad);
+            area.Intersect(new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+            if (area.Width <= 0 || area.Height <= 0) { return; }
+
+            BitmapData data = bitmap.LockBits(area, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                int w = area.Width;
+                int h = area.Height;
+                // Copy row by row: the stride is the whole bitmap's, so the locked area
+                // ends w pixels into its last row.
+                int[] pixels = new int[w * h];
+                for (int y = 0; y < h; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), pixels, y * w, w);
+                }
+
+                float[][] channels = new float[4][];
+                for (int c = 0; c < 4; c++) { channels[c] = new float[w * h]; }
+                for (int y = 0; y < h; y++)
+                {
+                    for (int x = 0; x < w; x++)
+                    {
+                        int p = pixels[y * w + x];
+                        int i = y * w + x;
+                        channels[0][i] = p & 0xFF;
+                        channels[1][i] = (p >> 8) & 0xFF;
+                        channels[2][i] = (p >> 16) & 0xFF;
+                        channels[3][i] = (p >> 24) & 0xFF;
+                    }
+                }
+
+                // Three box blurs in each direction approximate a Gaussian blur.
+                float[] scratch = new float[Math.Max(w, h)];
+                float[][] blurred = new float[4][];
+                for (int c = 0; c < 4; c++)
+                {
+                    blurred[c] = (float[])channels[c].Clone();
+                    for (int pass = 0; pass < 3; pass++)
+                    {
+                        BoxBlur(blurred[c], w, h, radius, true, scratch);
+                        BoxBlur(blurred[c], w, h, radius, false, scratch);
+                    }
+                }
+
+                float cx = box.Left + box.Width / 2f - area.Left;
+                float cy = box.Top + box.Height / 2f - area.Top;
+                float hx = box.Width / 2f;
+                float hy = box.Height / 2f;
+                float r = Math.Min(cornerRadius, Math.Min(hx, hy));
+                float edge = Math.Max(feather, 1f);
+                for (int y = 0; y < h; y++)
+                {
+                    for (int x = 0; x < w; x++)
+                    {
+                        // Signed distance to the rounded box: negative inside, positive outside.
+                        float qx = Math.Abs(x + 0.5f - cx) - (hx - r);
+                        float qy = Math.Abs(y + 0.5f - cy) - (hy - r);
+                        float ox = Math.Max(qx, 0f);
+                        float oy = Math.Max(qy, 0f);
+                        float d = (float)Math.Sqrt(ox * ox + oy * oy) + Math.Min(Math.Max(qx, qy), 0f) - r;
+                        float t = (0.35f * edge - d) / edge;
+                        if (t <= 0f) { continue; }
+                        if (t > 1f) { t = 1f; }
+                        t = t * t * (3f - 2f * t);
+
+                        int i = y * w + x;
+                        int b = Blend(channels[0][i], blurred[0][i], t);
+                        int g = Blend(channels[1][i], blurred[1][i], t);
+                        int rd = Blend(channels[2][i], blurred[2][i], t);
+                        int a = Blend(channels[3][i], blurred[3][i], t);
+                        pixels[y * w + x] = (a << 24) | (rd << 16) | (g << 8) | b;
+                    }
+                }
+                for (int y = 0; y < h; y++)
+                {
+                    Marshal.Copy(pixels, y * w, IntPtr.Add(data.Scan0, y * data.Stride), w);
+                }
+            }
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
+        }
+
+        static int Blend(float from, float to, float t)
+        {
+            int value = (int)Math.Round(from + (to - from) * t);
+            return value < 0 ? 0 : (value > 255 ? 255 : value);
+        }
+
+        // A running-sum box blur along rows (horizontal) or columns, clamping at the edges.
+        static void BoxBlur(float[] values, int w, int h, int radius, bool horizontal, float[] scratch)
+        {
+            int lines = horizontal ? h : w;
+            int length = horizontal ? w : h;
+            int step = horizontal ? 1 : w;
+            float scale = 1f / (radius * 2 + 1);
+            for (int line = 0; line < lines; line++)
+            {
+                int start = horizontal ? line * w : line;
+                float sum = 0f;
+                for (int k = -radius; k <= radius; k++)
+                {
+                    int j = Math.Min(Math.Max(k, 0), length - 1);
+                    sum += values[start + j * step];
+                }
+                for (int j = 0; j < length; j++)
+                {
+                    scratch[j] = sum * scale;
+                    int add = Math.Min(j + radius + 1, length - 1);
+                    int remove = Math.Max(j - radius, 0);
+                    sum += values[start + add * step] - values[start + remove * step];
+                }
+                for (int j = 0; j < length; j++) { values[start + j * step] = scratch[j]; }
+            }
+        }
+    }
+}
+'@
+}
+
+function Get-RoundedRectanglePath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Drawing.RectangleF]$Rectangle,
+
+        [Parameter(Mandatory = $true)]
+        [double]$Radius
+    )
+
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $r = [Math]::Min($Radius, [Math]::Min($Rectangle.Width, $Rectangle.Height) / 2.0)
+    if ($r -le 0) {
+        $path.AddRectangle($Rectangle)
+        return , $path
+    }
+    $d = [single]($r * 2)
+    $path.AddArc($Rectangle.Left, $Rectangle.Top, $d, $d, 180, 90)
+    $path.AddArc($Rectangle.Right - $d, $Rectangle.Top, $d, $d, 270, 90)
+    $path.AddArc($Rectangle.Right - $d, $Rectangle.Bottom - $d, $d, $d, 0, 90)
+    $path.AddArc($Rectangle.Left, $Rectangle.Bottom - $d, $d, $d, 90, 90)
+    $path.CloseFigure()
+    return , $path
+}
+
+# Draws a block's readability backdrop: a soft blur of the picture behind the text,
+# then an optional box of solid color. Both cover the text plus a margin around it.
+function Invoke-BlockBackdrop {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Drawing.Bitmap]$Bitmap,
+
+        [Parameter(Mandatory = $true)]
+        [System.Drawing.Graphics]$Graphics,
+
+        [Parameter(Mandatory = $true)]
+        [object]$Block,
+
+        [Parameter(Mandatory = $true)]
+        [double]$Left,
+
+        [Parameter(Mandatory = $true)]
+        [double]$Top,
+
+        [Parameter(Mandatory = $true)]
+        [double]$BlockWidth,
+
+        [Parameter(Mandatory = $true)]
+        [double]$BlockHeight,
+
+        [Parameter(Mandatory = $true)]
+        [int]$ScreenHeight
+    )
+
+    $blur = [double](Get-OptionalProperty -Object $Block -Name 'blur' -Default 0)
+    $boxColor = Get-OptionalProperty -Object $Block -Name 'boxColor'
+    if ($blur -le 0 -and $null -eq $boxColor) { return }
+    if ($BlockWidth -le 0 -or $BlockHeight -le 0) { return }
+
+    $margin = $script:BackdropMargin * $ScreenHeight
+    $corner = $script:BackdropCorner * $ScreenHeight
+    $box = New-Object System.Drawing.RectangleF(
+        [single]($Left - $margin), [single]($Top - $margin),
+        [single]($BlockWidth + 2 * $margin), [single]($BlockHeight + 2 * $margin))
+
+    if ($blur -gt 0) {
+        Import-BackdropHelper
+        # Blur strength 100 is a blur radius of 2.5% of the screen height, per pass.
+        $radius = [int][Math]::Max(1, [Math]::Round($blur / 100.0 * 0.025 * $ScreenHeight))
+        $feather = $script:BackdropFeather * $ScreenHeight + $radius / 2.0
+        $Graphics.Flush()
+        [CtsWallpaperOverlay.Backdrop]::SoftBlur($Bitmap, $box, [single]$corner, $radius, [single]$feather)
+    }
+
+    if ($null -ne $boxColor) {
+        $opacity = [double](Get-OptionalProperty -Object $Block -Name 'boxOpacity' -Default 50)
+        $rgb = ConvertTo-DrawingColor $boxColor
+        $alpha = [int][Math]::Round([Math]::Min(100, [Math]::Max(0, $opacity)) * 2.55)
+        $path = Get-RoundedRectanglePath -Rectangle $box -Radius $corner
+        $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb($alpha, $rgb))
+        try {
+            $Graphics.FillPath($brush, $path)
+        }
+        finally {
+            $brush.Dispose()
+            $path.Dispose()
+        }
+    }
+}
+
 function Invoke-OverlayRender {
     param(
         [Parameter(Mandatory = $true)]
@@ -806,6 +1054,7 @@ function Invoke-OverlayRender {
         # Where each block landed, in pixels. Preview mode reports this so the designer
         # can draw selection boxes for drag and resize.
         $layout = New-Object System.Collections.Generic.List[object]
+        $placed = New-Object System.Collections.Generic.List[object]
 
         foreach ($block in @(Get-OptionalProperty -Object $Config -Name 'blocks' -Default @())) {
             $align = Get-OptionalProperty -Object $block -Name 'align' -Default 'left'
@@ -879,13 +1128,30 @@ function Invoke-OverlayRender {
                     height = [Math]::Round($blockHeight, 2)
                 })
 
-            $y = $top
-            foreach ($entry in $measured) {
+            $placed.Add([pscustomobject]@{
+                    Block    = $block
+                    Measured = $measured
+                    Align    = $align
+                    Left     = $left
+                    Top      = $top
+                    Width    = $blockWidth
+                    Height   = $blockHeight
+                })
+        }
+
+        # Backdrops go under all text, so one block's blur never softens another block's text.
+        foreach ($item in $placed) {
+            Invoke-BlockBackdrop -Bitmap $bitmap -Graphics $graphics -Block $item.Block -Left $item.Left -Top $item.Top -BlockWidth $item.Width -BlockHeight $item.Height -ScreenHeight $Height
+        }
+
+        foreach ($item in $placed) {
+            $y = $item.Top
+            foreach ($entry in $item.Measured) {
                 if ($null -ne $entry.Path) {
-                    switch ($align) {
-                        'right' { $x = $left + $blockWidth - $entry.Width }
-                        'center' { $x = $left + ($blockWidth - $entry.Width) / 2.0 }
-                        default { $x = $left }
+                    switch ($item.Align) {
+                        'right' { $x = $item.Left + $item.Width - $entry.Width }
+                        'center' { $x = $item.Left + ($item.Width - $entry.Width) / 2.0 }
+                        default { $x = $item.Left }
                     }
 
                     $matrix = New-Object System.Drawing.Drawing2D.Matrix

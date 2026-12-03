@@ -271,6 +271,45 @@ void main() {
     });
   });
 
+  test('text block backdrops round-trip and are validated', () {
+    final block = OverlayTextBlock.fromJson({
+      'anchor': 'center',
+      'blur': 40,
+      'boxColor': '#102030',
+      'boxOpacity': 65,
+      'lines': [
+        {'text': 'Hi'},
+      ],
+    });
+    expect(
+      (block.blur, block.boxColor, block.boxOpacity),
+      (40.0, '#102030', 65.0),
+    );
+    final json = block.toJson();
+    expect(json['blur'], 40.0);
+    expect(json['boxColor'], '#102030');
+    expect(json['boxOpacity'], 65.0);
+
+    // Without a backdrop the keys are left out.
+    final plain = OverlayTextBlock().toJson();
+    expect(plain.containsKey('blur'), isFalse);
+    expect(plain.containsKey('boxColor'), isFalse);
+    expect(plain.containsKey('boxOpacity'), isFalse);
+
+    final config = WallpaperOverlayConfig.starter();
+    config.blocks.first
+      ..blur = 120
+      ..boxColor = '#80102030'
+      ..boxOpacity = -1;
+    final problems = config.validate();
+    expect(problems, contains('Text block 1 blur must be from 0 to 100.'));
+    expect(problems, contains('Text block 1 box color must be #RRGGBB.'));
+    expect(
+      problems,
+      contains('Text block 1 box opacity must be from 0 to 100 percent.'),
+    );
+  });
+
   group('preview drag and resize', () {
     test('bottom positions are measured from the top of the taskbar', () {
       final block = OverlayTextBlock(anchor: 'bottomRight');

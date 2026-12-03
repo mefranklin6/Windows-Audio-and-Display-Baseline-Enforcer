@@ -2105,6 +2105,83 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
         const SizedBox(height: 8),
         for (var l = 0; l < block.lines.length; l++)
           _buildLineStyle(index, block, l),
+        const Divider(height: 24),
+        _buildBackdropControls(index, block),
+      ],
+    );
+  }
+
+  /// Settings that keep text readable over busy pictures: a soft blur of the
+  /// picture behind the block, and a box of color behind it.
+  Widget _buildBackdropControls(int index, OverlayTextBlock block) {
+    final theme = Theme.of(context);
+    String percent(double value) => '${value.round()}%';
+    String blurLabel(double value) => value == 0 ? 'Off' : '${value.round()}';
+    final boxColor = block.boxColor;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Readability', style: theme.textTheme.labelLarge),
+        const SizedBox(height: 4),
+        Text(
+          'Blur or cover a busy background behind this block. Both reach a '
+          'little past the text.',
+          style: theme.textTheme.bodySmall,
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            const Expanded(child: Text('Blur behind text')),
+            Text(blurLabel(block.blur), style: theme.textTheme.bodySmall),
+          ],
+        ),
+        Slider(
+          key: Key('blockBlur-$index'),
+          value: block.blur.clamp(0, 100).toDouble(),
+          max: 100,
+          divisions: 20,
+          label: blurLabel(block.blur),
+          semanticFormatterCallback: blurLabel,
+          onChanged: (value) =>
+              _update(() => block.blur = value, coalesce: (block, 'blur')),
+        ),
+        SwitchListTile(
+          key: Key('blockBox-$index'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Box behind text'),
+          value: boxColor != null,
+          onChanged: (on) => _update(() {
+            block.boxColor = on ? '#000000' : null;
+            if (on && block.boxOpacity == 0) block.boxOpacity = 50;
+          }),
+        ),
+        if (boxColor != null) ...[
+          _ColorField(
+            label: 'Box color',
+            allowAlpha: false,
+            value: boxColor,
+            onChanged: (value) => _update(() => block.boxColor = value),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              const Expanded(child: Text('Box opacity')),
+              Text(percent(block.boxOpacity), style: theme.textTheme.bodySmall),
+            ],
+          ),
+          Slider(
+            key: Key('blockBoxOpacity-$index'),
+            value: block.boxOpacity.clamp(0, 100).toDouble(),
+            max: 100,
+            divisions: 20,
+            label: percent(block.boxOpacity),
+            semanticFormatterCallback: percent,
+            onChanged: (value) => _update(
+              () => block.boxOpacity = value,
+              coalesce: (block, 'boxOpacity'),
+            ),
+          ),
+        ],
       ],
     );
   }

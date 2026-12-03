@@ -243,6 +243,9 @@ class OverlayTextBlock {
     this.offsetY = 0,
     this.align = 'left',
     this.lineSpacing = 1,
+    this.blur = 0,
+    this.boxColor,
+    this.boxOpacity = 50,
     List<OverlayLine>? lines,
   }) : lines = lines ?? [OverlayLine(text: 'New text')];
 
@@ -253,6 +256,11 @@ class OverlayTextBlock {
         offsetY: _number(json, 'offsetY', 0),
         align: _string(json, 'align', 'left'),
         lineSpacing: _number(json, 'lineSpacing', 1),
+        blur: _number(json, 'blur', 0),
+        boxColor: json['boxColor'] is String
+            ? json['boxColor'] as String
+            : null,
+        boxOpacity: _number(json, 'boxOpacity', 50),
         lines: _list(json, 'lines').map(OverlayLine.fromJson).toList(),
       );
 
@@ -263,6 +271,15 @@ class OverlayTextBlock {
   double offsetY;
   String align;
   double lineSpacing;
+
+  /// How strongly the picture behind the block is blurred, 0 (off) to 100.
+  double blur;
+
+  /// A box of this color (#RRGGBB) behind the text, or null for none.
+  String? boxColor;
+
+  /// The box's opacity in percent, 0 to 100.
+  double boxOpacity;
   List<OverlayLine> lines;
 
   Map<String, dynamic> toJson() => {
@@ -271,6 +288,8 @@ class OverlayTextBlock {
     'offsetY': offsetY,
     'align': align,
     'lineSpacing': lineSpacing,
+    if (blur != 0) 'blur': blur,
+    if (boxColor != null) ...{'boxColor': boxColor, 'boxOpacity': boxOpacity},
     'lines': [for (final line in lines) line.toJson()],
   };
 
@@ -467,6 +486,17 @@ class WallpaperOverlayConfig {
       }
       if (!_inRange(block.lineSpacing, 0.5, 3)) {
         problems.add('$label line spacing must be from 0.5 to 3.');
+      }
+      if (!_inRange(block.blur, 0, 100)) {
+        problems.add('$label blur must be from 0 to 100.');
+      }
+      final boxColor = block.boxColor;
+      if (boxColor != null &&
+          !RegExp(r'^#[0-9A-Fa-f]{6}$').hasMatch(boxColor)) {
+        problems.add('$label box color must be #RRGGBB.');
+      }
+      if (!_inRange(block.boxOpacity, 0, 100)) {
+        problems.add('$label box opacity must be from 0 to 100 percent.');
       }
       if (block.lines.isEmpty || block.lines.length > 64) {
         problems.add('$label must have from 1 to 64 lines.');
