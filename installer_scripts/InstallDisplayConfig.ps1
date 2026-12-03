@@ -13,7 +13,7 @@ else {
     $standalone = $false
 }
 
-$Version = '6.0.1'
+$Version = '6.1.0'
 
 Import-Module (Join-Path $PSScriptRoot 'shared\SharedHelpers.psm1') -Force
 
