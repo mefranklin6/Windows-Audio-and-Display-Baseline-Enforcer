@@ -133,6 +133,15 @@ The optional Wallpaper Designer installs a rendering script that can gather info
 
 ## Release Changelog
 
+### v3.6.0
+
+3 December 2026
+
+- Bump DisplayConfig version to 6.1.0 to enable scaling recall. Thanks MartinGC94!
+- Display recall restores each display's scaling (for example 125% or 150%) along with the layout. Save the display settings again on each PC to capture scaling.
+- Display configuration in monitoring shows each display's saved scaling
+- Configuration backup and restore include saved display scaling
+
 ### v3.5.0
 
 3 December 2026
