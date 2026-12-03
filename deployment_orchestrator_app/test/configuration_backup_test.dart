@@ -175,7 +175,7 @@ void main() {
     );
 
     expect(result.success, isTrue);
-    expect(result.copiedFiles, [displayConfigurationFileName]);
+    expect(result.copiedFiles, displayConfigurationFileNames);
     final versions = await const ConfigurationBackupRepository().versions(
       backups.path,
       'PC-004',
@@ -192,6 +192,32 @@ void main() {
         '${versions.first.folder.path}${Platform.pathSeparator}$displayConfigurationFileName',
       ).existsSync(),
       isTrue,
+    );
+  });
+
+  test('backs up a display profile saved without scaling', () async {
+    await writeTarget('no-scale');
+    await File(
+      '${target.path}${Platform.pathSeparator}$displayScaleConfigurationFileName',
+    ).delete();
+    final service = ConfigurationBackupService(
+      projectRoot: workspace.path,
+      targetFolderResolver: (_) => target.path,
+    );
+
+    final result = await service.backup(
+      'PC-SCALE',
+      backups.path,
+      overwrite: false,
+    );
+
+    expect(result.success, isTrue);
+    expect(
+      result.copiedFiles,
+      unorderedEquals([
+        ...audioConfigurationFileNames,
+        displayConfigurationFileName,
+      ]),
     );
   });
 

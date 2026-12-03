@@ -7,9 +7,18 @@ const audioConfigurationFileNames = <String>[
   'audio_levels.json',
 ];
 const displayConfigurationFileName = 'display_config_profile.xml';
+
+/// Saved display scaling. It is optional, because profiles saved before
+/// DisplayConfig 6.1.0 do not have it, and it only makes sense together with
+/// [displayConfigurationFileName].
+const displayScaleConfigurationFileName = 'display_scale_profile.xml';
+const displayConfigurationFileNames = <String>[
+  displayConfigurationFileName,
+  displayScaleConfigurationFileName,
+];
 const configurationFileNames = <String>[
   ...audioConfigurationFileNames,
-  displayConfigurationFileName,
+  ...displayConfigurationFileNames,
 ];
 
 enum BackupConflictPolicy { overwriteAll, missingPcsOnly }
@@ -236,8 +245,11 @@ class ConfigurationBackupService {
     );
     final filesToCopy = <String>[
       if (hasCompleteAudio) ...audioConfigurationFileNames,
-      if (available.containsKey(displayConfigurationFileName))
+      if (available.containsKey(displayConfigurationFileName)) ...[
         displayConfigurationFileName,
+        if (available.containsKey(displayScaleConfigurationFileName))
+          displayScaleConfigurationFileName,
+      ],
     ];
     if (filesToCopy.isEmpty) {
       return ConfigurationOperationResult(

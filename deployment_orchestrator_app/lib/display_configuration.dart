@@ -47,6 +47,7 @@ class DisplayMonitor {
     required this.rotation,
     required this.refreshRate,
     required this.primary,
+    this.scale,
   });
 
   factory DisplayMonitor.fromJson(Map<String, dynamic> json) {
@@ -62,6 +63,7 @@ class DisplayMonitor {
       rotation: integer('rotation'),
       refreshRate: (json['refresh_rate'] as num?)?.toDouble(),
       primary: json['primary'] as bool? ?? false,
+      scale: (json['scale'] as num?)?.toInt(),
     );
   }
 
@@ -74,6 +76,9 @@ class DisplayMonitor {
   final int rotation;
   final double? refreshRate;
   final bool primary;
+
+  /// Saved scaling in percent, or null when the profile has no saved scaling.
+  final int? scale;
 
   String get label => name.isEmpty ? 'Display $number' : name;
   String get resolution => '$width × $height';
@@ -302,7 +307,7 @@ class MonitorArrangement extends StatelessWidget {
       label: monitors
           .map(
             (monitor) =>
-                'Display ${monitor.number}, ${monitor.resolution}, position ${monitor.x}, ${monitor.y}${monitor.primary ? ', primary' : ''}',
+                'Display ${monitor.number}, ${monitor.resolution}, position ${monitor.x}, ${monitor.y}${monitor.scale == null ? '' : ', scaling ${monitor.scale}%'}${monitor.primary ? ', primary' : ''}',
           )
           .join('. '),
       child: Card(
@@ -434,6 +439,11 @@ class _MonitorDetails extends StatelessWidget {
                     ),
                     Text('${monitor.resolution} · $refreshText'),
                     Text('Position ${monitor.x}, ${monitor.y}'),
+                    Text(
+                      monitor.scale == null
+                          ? 'Scaling not saved'
+                          : 'Scaling ${monitor.scale}%',
+                    ),
                     if (monitor.rotation != 0)
                       Text('Rotated ${monitor.rotation}°'),
                     if (monitor.primary)

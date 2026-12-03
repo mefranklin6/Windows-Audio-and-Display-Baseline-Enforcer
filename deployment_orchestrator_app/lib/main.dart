@@ -868,7 +868,7 @@ Set<String> missingConfigurationFilesForRestore(MonitoringPcResult result) {
     missing.addAll(audioConfigurationFileNames);
   }
   if ((intent?.displayRecall ?? true) && !result.displayConfigured) {
-    missing.add(displayConfigurationFileName);
+    missing.addAll(displayConfigurationFileNames);
   }
   return missing;
 }

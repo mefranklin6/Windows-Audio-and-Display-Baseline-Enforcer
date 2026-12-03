@@ -17,6 +17,7 @@ void main() {
           'y': 0,
           'rotation': 0,
           'refresh_rate': 60,
+          'scale': 150,
           'primary': true,
         },
         {
@@ -39,6 +40,8 @@ void main() {
     expect(configuration.monitors.first.resolution, '1920 × 1080');
     expect(configuration.monitors.last.x, 1920);
     expect(configuration.monitors.last.y, 278);
+    expect(configuration.monitors.first.scale, 150);
+    expect(configuration.monitors.last.scale, isNull);
   });
 
   testWidgets('renders arrangement, mode, resolutions, and monitor names', (
@@ -59,6 +62,7 @@ void main() {
         rotation: 0,
         refreshRate: 60,
         primary: true,
+        scale: 125,
       ),
       DisplayMonitor(
         number: 2,
@@ -94,6 +98,8 @@ void main() {
     expect(find.text('1920 × 1080 · 60 Hz'), findsOneWidget);
     expect(find.text('1080 × 1920 · 59.94 Hz'), findsOneWidget);
     expect(find.text('Rotated 90°'), findsOneWidget);
+    expect(find.text('Scaling 125%'), findsOneWidget);
+    expect(find.text('Scaling not saved'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
