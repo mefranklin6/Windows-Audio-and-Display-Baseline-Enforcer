@@ -584,18 +584,45 @@ function ConvertTo-SafeText {
     return $text
 }
 
+function Get-UsedFieldName {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Config
+    )
+
+    # Names of fields that appear as {Name} in any line, so nothing else on the PC is read.
+    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($block in @(Get-OptionalProperty -Object $Config -Name 'blocks' -Default @())) {
+        foreach ($line in @(Get-OptionalProperty -Object $block -Name 'lines' -Default @())) {
+            $text = [string](Get-OptionalProperty -Object $line -Name 'text' -Default '')
+            foreach ($match in [System.Text.RegularExpressions.Regex]::Matches($text, '\{([A-Za-z][A-Za-z0-9_]{0,63})\}')) {
+                [void]$used.Add($match.Groups[1].Value)
+            }
+        }
+    }
+    return , $used
+}
+
 function Resolve-OverlayField {
     param(
         [Parameter(Mandatory = $true)]
         [object]$Config,
 
         [Parameter(Mandatory = $false)]
-        [hashtable]$Overrides = @{}
+        [hashtable]$Overrides = @{},
+
+        # Only the designer's "Test read" sets this; renders read just the fields they show.
+        [Parameter(Mandatory = $false)]
+        [switch]$IncludeUnused
     )
 
+    $used = Get-UsedFieldName -Config $Config
     $values = [ordered]@{}
     foreach ($field in @(Get-OptionalProperty -Object $Config -Name 'fields' -Default @())) {
         $name = [string]$field.name
+        if (-not $IncludeUnused -and -not $used.Contains($name)) {
+            continue
+        }
         if ($Overrides.ContainsKey($name)) {
             $values[$name] = ConvertTo-SafeText $Overrides[$name]
             continue
@@ -1536,7 +1563,7 @@ try {
     }
 
     if ($ResolveFieldsOnly) {
-        $values = Resolve-OverlayField -Config $config -Overrides $overrides
+        $values = Resolve-OverlayField -Config $config -Overrides $overrides -IncludeUnused
         $result = [ordered]@{ fields = $values; warnings = @($script:Warnings) }
         [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 4))
         exit 0
