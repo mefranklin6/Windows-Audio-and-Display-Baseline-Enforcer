@@ -81,9 +81,27 @@ $inspection = {
     }
 
     function Get-DisplayConfigurationSummary {
-        param([string]$ProfilePath)
+        param(
+            [string]$ProfilePath,
+            [string]$ScaleProfilePath
+        )
 
         $dispProfile = Import-Clixml -LiteralPath $ProfilePath -ErrorAction Stop
+        # Scaling is optional: profiles saved before DisplayConfig 6.1.0 have no scale file.
+        $scalesById = @{}
+        if ((-not [string]::IsNullOrWhiteSpace($ScaleProfilePath)) -and
+            (Test-Path -LiteralPath $ScaleProfilePath -PathType Leaf)) {
+            try {
+                foreach ($scale in @(Import-Clixml -LiteralPath $ScaleProfilePath -ErrorAction Stop)) {
+                    if ($null -ne $scale.DisplayId -and $null -ne $scale.CurrentScale) {
+                        $scalesById[[int]$scale.DisplayId] = [int]$scale.CurrentScale
+                    }
+                }
+            }
+            catch {
+                $scalesById = @{}
+            }
+        }
         $paths = @($dispProfile.PathArray)
         $modes = @($dispProfile.ModeArray)
         $pathNames = @($dispProfile.AvailablePathNames)
@@ -145,6 +163,8 @@ $inspection = {
             $x = [int]$sourceMode.position.x
             $y = [int]$sourceMode.position.y
             $desktopKeys += '{0}:{1}' -f $x, $y
+            # DisplayConfig display IDs follow the AvailablePathNames order, like the display number.
+            $scalePercent = if ($scalesById.ContainsKey($displayNumber)) { $scalesById[$displayNumber] } else { $null }
             $monitors += [pscustomobject][ordered]@{
                 number       = $displayNumber
                 name         = $displayName
@@ -154,6 +174,7 @@ $inspection = {
                 y            = $y
                 rotation     = $rotation
                 refresh_rate = $refreshRate
+                scale        = $scalePercent
                 primary      = ($x -eq 0) -and ($y -eq 0)
             }
         }
@@ -272,6 +293,7 @@ $inspection = {
         ''
     }
     $displayProfilePath = Join-Path $ctsFolder 'display_config_profile.xml'
+    $displayScaleProfilePath = Join-Path $ctsFolder 'display_scale_profile.xml'
     $audioLevelsPath = Join-Path $ctsFolder 'audio_levels.json'
     $audioDevicesPath = Join-Path $ctsFolder 'audio_device_list.json'
     $audioConfigured = $ctsDeployed -and
@@ -306,7 +328,7 @@ $inspection = {
     $displayConfigurationError = ''
     if ($displayConfigured) {
         try {
-            $displayConfiguration = Get-DisplayConfigurationSummary -ProfilePath $displayProfilePath
+            $displayConfiguration = Get-DisplayConfigurationSummary -ProfilePath $displayProfilePath -ScaleProfilePath $displayScaleProfilePath
         }
         catch {
             $displayConfigurationError = $_.Exception.Message
