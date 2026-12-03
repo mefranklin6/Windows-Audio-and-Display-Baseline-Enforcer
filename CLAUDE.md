@@ -18,7 +18,8 @@ flutter pub get
 flutter run -d windows                      # dev run; locates scripts from the repo automatically
 dart format lib test
 flutter analyze
-flutter test                                # all tests (CI runs this on tag builds)
+flutter test                                # all tests (CI runs this on PRs to main and tag builds)
+$env:CTS_POWERSHELL_TESTS = '1'; flutter test test/integration   # opt-in: real PowerShell, renderer read-only modes
 flutter test test/native_orchestrator_test.dart          # single file
 flutter test test/native_orchestrator_test.dart --plain-name "<test name>"   # single test
 flutter build windows --release --dart-define APP_VERSION=1.2.3
@@ -32,7 +33,7 @@ $releaseDir = (Resolve-Path .\build\windows\x64\runner\Release).Path
 iscc.exe "/DAppVersion=1.0.0" "/DSourceDir=$releaseDir" "/DRepoRoot=$repoRoot" "/DOutputDir=$repoRoot\dist" ..\installer\windows-setup.iss
 ```
 
-PowerShell is linted by PSScriptAnalyzer in CI (`.github/workflows/powershell.yml`) on pushes and PRs to main. To check locally: `Invoke-ScriptAnalyzer -Path . -Recurse`.
+PowerShell is linted by PSScriptAnalyzer in CI (`.github/workflows/powershell.yml`) on pushes and PRs to main. `.github/workflows/test.yml` runs the app tests, the opt-in renderer tests, and `tests/powershell/Test-StartupBatch.ps1`, which runs the real overlay installer and Cleanup on the disposable runner. That script changes `C:\ProgramData`, so it refuses to run outside GitHub Actions without `-DisposableMachine`. To check locally: `Invoke-ScriptAnalyzer -Path . -Recurse`.
 
 Releases: pushing a tag `vMAJOR.MINOR.PATCH` triggers `.github/workflows/build-windows.yml`. It tests, builds with `APP_VERSION` set from the tag, packages with `installer/windows-setup.iss`, and publishes a GitHub Release with a SHA-256 checksum. The `pubspec.yaml` version is not the source of truth. `update_checker.dart` reads `APP_VERSION` (default `1.0.0`). Release notes live in the "Release Changelog" section of the root `README.md`.
 
@@ -41,7 +42,7 @@ Releases: pushing a tag `vMAJOR.MINOR.PATCH` triggers `.github/workflows/build-w
 ### How the app drives PowerShell
 
 - `lib/native_orchestrator.dart` is the core engine, and it has no UI. `NativeOrchestrator.deploy/monitor/uninstall` run targets concurrently up to `maxWorkers` using `_parallelMap`. Each target gets its own `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <script> ...` child process, with the working directory set to `projectRoot`.
-- All process launches go through the `CommandExecutor` interface. Tests inject a `FakeCommandExecutor` (see `test/native_orchestrator_test.dart`) that records calls and returns canned `CommandResult`s, so tests never run real PowerShell. Keep new process calls behind this interface.
+- All process launches go through the `CommandExecutor` interface. Tests inject a `FakeCommandExecutor` (see `test/native_orchestrator_test.dart`) that records calls and returns canned `CommandResult`s, so tests never run real PowerShell. The exception is `test/integration/`, which is skipped unless `CTS_POWERSHELL_TESTS=1`. Keep new process calls behind this interface.
 - Before every operation, `verifyPowerShellExecutionPolicy()` checks the effective execution policy. An `AllSigned` or `Restricted` policy set by GPO raises `PowerShellExecutionPolicyException`. The app never changes the persistent policy.
 - **Deploy sequence per target:** ping, then a WinRM check (`Invoke-Command {1}`, skipped for `localhost`), then the scripts below in this fixed order. Disabled scripts are skipped:
   1. `InstallAudioDeviceCmdlets.ps1`

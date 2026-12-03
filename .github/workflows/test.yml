@@ -1,0 +1,61 @@
+name: Tests
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: App tests
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: deployment_orchestrator_app
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Check formatting
+        run: dart format --output=none --set-exit-if-changed lib test
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Run tests
+        run: flutter test
+
+      # Starts real Windows PowerShell in the renderer's read-only modes.
+      - name: Run renderer tests with PowerShell
+        env:
+          CTS_POWERSHELL_TESTS: "1"
+        run: flutter test test/integration
+
+  login-setup:
+    name: Login setup on a disposable runner
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Runs the real installer and Cleanup against this runner's C:\ProgramData.
+      - name: Install Wallpaper Overlay and merge Startup bats
+        shell: powershell
+        run: .\tests\powershell\Test-StartupBatch.ps1

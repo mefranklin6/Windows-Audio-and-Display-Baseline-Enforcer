@@ -227,7 +227,7 @@ void main() {
       expect(result.errors.single, contains('could not be read'));
     });
 
-    test('saves atomically and loads back', () async {
+    test('saves a new profile and loads it back', () async {
       final folder = Directory('${temp.path}${Platform.pathSeparator}new');
       await saveWallpaperOverlayConfig(
         folder,
@@ -238,6 +238,45 @@ void main() {
       ]);
       final loaded = await loadWallpaperOverlayConfig(folder);
       expect(loaded?.toJson(), WallpaperOverlayConfig.starter().toJson());
+    });
+
+    test('replaces a saved profile without leaving temp files', () async {
+      final folder = Directory('${temp.path}${Platform.pathSeparator}p');
+      await saveWallpaperOverlayConfig(
+        folder,
+        WallpaperOverlayConfig.starter(),
+      );
+      final changed = WallpaperOverlayConfig.starter()
+        ..backgroundColor = '#123456';
+
+      await saveWallpaperOverlayConfig(folder, changed);
+
+      expect(folder.listSync().map((e) => e.uri.pathSegments.last), [
+        wallpaperOverlayConfigFileName,
+      ]);
+      final loaded = await loadWallpaperOverlayConfig(folder);
+      expect(loaded?.backgroundColor, '#123456');
+    });
+
+    test('a failed save keeps the previous profile', () async {
+      final folder = Directory('${temp.path}${Platform.pathSeparator}p');
+      await saveWallpaperOverlayConfig(
+        folder,
+        WallpaperOverlayConfig.starter(),
+      );
+      final before = await wallpaperOverlayConfigFile(folder).readAsString();
+      // A folder where the temp file goes makes the write fail part way.
+      Directory('${wallpaperOverlayConfigFile(folder).path}.$pid.tmp')
+          .createSync();
+      final changed = WallpaperOverlayConfig.starter()
+        ..backgroundColor = '#123456';
+
+      await expectLater(
+        saveWallpaperOverlayConfig(folder, changed),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      expect(await wallpaperOverlayConfigFile(folder).readAsString(), before);
     });
 
     test('imports an image into the folder', () async {
