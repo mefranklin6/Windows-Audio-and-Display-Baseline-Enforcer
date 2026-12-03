@@ -171,10 +171,7 @@ class AudioConfigurationData {
     for (final volumeKey in audioLevelNames.keys) {
       parseAudioVolume(levels[volumeKey], key: volumeKey);
       final muteKey = audioMuteKeys[volumeKey]!;
-      final muteValue = levels[muteKey];
-      if (muteValue != null && muteValue is! bool) {
-        throw FormatException('$muteKey must be true, false, null, or absent.');
-      }
+      parseAudioMute(levels[muteKey], key: muteKey);
     }
     return AudioConfigurationData(
       levels: levels,
@@ -196,7 +193,7 @@ class AudioConfigurationData {
 }
 
 double? parseAudioVolume(Object? raw, {required String key}) {
-  if (_isUnavailableAudioVolume(raw)) return null;
+  if (_isUnavailableAudioValue(raw)) return null;
   final value = switch (raw) {
     num number => number.toDouble(),
     String text => double.tryParse(text.replaceAll('%', '').trim()),
@@ -208,7 +205,18 @@ double? parseAudioVolume(Object? raw, {required String key}) {
   return value;
 }
 
-bool _isUnavailableAudioVolume(Object? raw) {
+/// Returns the saved mute state, or null when it was not recorded or the
+/// device did not exist when the settings were saved.
+bool? parseAudioMute(Object? raw, {required String key}) {
+  if (raw == null || _isUnavailableAudioValue(raw)) return null;
+  if (raw is bool) return raw;
+  throw FormatException('$key must be true, false, null, or absent.');
+}
+
+// save_audio_config.ps1 emits its "No value found for ..." message on the
+// function's output stream, so a value read from a missing device is saved
+// as the array ["No value found for ...", null] rather than null.
+bool _isUnavailableAudioValue(Object? raw) {
   if (raw is! List || !raw.contains(null)) return false;
   return raw.whereType<String>().any(
     (message) => message.trimLeft().startsWith('No value found for'),
@@ -397,7 +405,10 @@ class _AudioConfigurationDialogState extends State<AudioConfigurationDialog> {
     };
     _mutes = {
       for (final key in audioLevelNames.keys)
-        key: data.levels[audioMuteKeys[key]] as bool?,
+        key: parseAudioMute(
+          data.levels[audioMuteKeys[key]],
+          key: audioMuteKeys[key]!,
+        ),
     };
     _deviceSelections = {
       for (final type in const ['Playback', 'Recording'])

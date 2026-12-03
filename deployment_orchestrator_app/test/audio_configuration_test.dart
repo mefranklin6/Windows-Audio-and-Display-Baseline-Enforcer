@@ -22,10 +22,20 @@ const _legacyLevelsJson = '''{
 }''';
 
 const _noRecordingLevelsJson = '''{
+  "PlaybackCommunicationMute": false,
   "PlaybackCommunicationVolume": "89%",
+  "PlaybackMute": false,
   "PlaybackVolume": "89%",
+  "RecordingCommunicationMute": [
+    "No value found for  Get-AudioDevice -RecordingCommunicationMute ",
+    null
+  ],
   "RecordingCommunicationVolume": [
     "No value found for  Get-AudioDevice -RecordingCommunicationVolume ",
+    null
+  ],
+  "RecordingMute": [
+    "No value found for  Get-AudioDevice -RecordingMute ",
     null
   ],
   "RecordingVolume": [
@@ -171,6 +181,23 @@ void main() {
     expect(
       parseAudioVolume(data.levels['RecordingVolume'], key: 'RecordingVolume'),
       isNull,
+    );
+    expect(
+      parseAudioMute(data.levels['RecordingMute'], key: 'RecordingMute'),
+      isNull,
+    );
+  });
+
+  test('rejects invalid raw mute values', () {
+    expect(
+      () => AudioConfigurationData.fromJsonText(
+        levelsJson: _levelsJson.replaceFirst(
+          '"RecordingMute": false',
+          '"RecordingMute": "yes"',
+        ),
+        devicesJson: _devicesJson,
+      ),
+      throwsFormatException,
     );
   });
 
