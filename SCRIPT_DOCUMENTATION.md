@@ -45,7 +45,8 @@ It performs the following:
 If you are installing multiple tools and running `Cleanup.ps1` last, continue to the [Cleanup section](#cleanup-script), otherwise follow the below steps:
 
 - After install, run `C:\ProgramData\CTS\run_display_config_save_profile.bat` on the target machine to capture a known-good display profile.
-- On future logins, the startup script recalls that saved display profile.
+- The save script stores the display layout in `display_config_profile.xml` and each display's scaling in `display_scale_profile.xml`.
+- On future logins, the startup script recalls the saved layout, then the saved scaling. Profiles saved without scaling recall only the layout. Save the profile again to add scaling.
 
 ### BGInfo Installer (legacy)
 
