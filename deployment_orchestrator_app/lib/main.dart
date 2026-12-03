@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'app_settings.dart';
@@ -14,6 +14,8 @@ import 'log_management.dart';
 import 'monitoring_report_export.dart';
 import 'native_orchestrator.dart';
 import 'update_checker.dart';
+import 'wallpaper_designer.dart';
+import 'wallpaper_overlay.dart';
 
 void main() {
   runApp(const DeploymentOrchestratorApp());
@@ -26,6 +28,9 @@ typedef WebUrlLauncher = Future<void> Function(String url);
 typedef BgInfoAssetValidator = Future<BgInfoFolderValidation> Function(
   Directory folder,
 );
+
+typedef WallpaperOverlayValidator =
+    Future<WallpaperOverlayFolderValidation> Function(Directory folder);
 
 const bgInfoDownloadUrl = 'https://download.sysinternals.com/files/BGInfo.zip';
 
@@ -310,6 +315,10 @@ class DeploymentOrchestratorApp extends StatefulWidget {
     this.webUrlLauncher,
     this.updateChecker,
     this.bgInfoAssetValidator,
+    this.wallpaperOverlayValidator,
+    this.designerDirectoryPicker,
+    this.imagePicker,
+    this.wallpaperRendererFactory,
     this.settingsStore,
     this.logSummaryReader,
     this.logCleaner,
@@ -322,6 +331,10 @@ class DeploymentOrchestratorApp extends StatefulWidget {
   final WebUrlLauncher? webUrlLauncher;
   final UpdateChecker? updateChecker;
   final BgInfoAssetValidator? bgInfoAssetValidator;
+  final WallpaperOverlayValidator? wallpaperOverlayValidator;
+  final DirectoryPicker? designerDirectoryPicker;
+  final WallpaperImagePicker? imagePicker;
+  final WallpaperRendererFactory? wallpaperRendererFactory;
   final SettingsStore? settingsStore;
   final LogSummaryReader? logSummaryReader;
   final LogCleaner? logCleaner;
@@ -378,6 +391,14 @@ class _DeploymentOrchestratorAppState extends State<DeploymentOrchestratorApp> {
               updateChecker: widget.updateChecker ?? checkForUpdates,
               bgInfoAssetValidator:
                   widget.bgInfoAssetValidator ?? validateBgInfoFolder,
+              wallpaperOverlayValidator:
+                  widget.wallpaperOverlayValidator ??
+                  validateWallpaperOverlayFolder,
+              designerDirectoryPicker:
+                  widget.designerDirectoryPicker ??
+                  pickWallpaperProfileDirectory,
+              imagePicker: widget.imagePicker ?? pickWallpaperBackgroundImage,
+              wallpaperRendererFactory: widget.wallpaperRendererFactory,
               initialSettings: _initialSettings,
               logSummaryReader:
                   widget.logSummaryReader ?? readLogStorageSummary,
@@ -407,6 +428,7 @@ enum MonitoringFilter {
   missingLogoutShortcut,
   missingRebootShortcut,
   missingBgInfo,
+  missingWallpaperOverlay,
   missingAudioDeviceCmdlets,
   missingDisplayConfig,
 }
@@ -523,6 +545,7 @@ class DeploymentIntent {
     required this.displayRecall,
     required this.bgInfoInstall,
     required this.desktopShortcuts,
+    this.wallpaperOverlayInstall = false,
   });
 
   factory DeploymentIntent.fromJson(Map<String, dynamic> json) {
@@ -532,6 +555,9 @@ class DeploymentIntent {
       displayRecall: json['display_recall'] as bool? ?? true,
       bgInfoInstall: json['bginfo_install'] as bool? ?? true,
       desktopShortcuts: json['desktop_shortcuts'] as bool? ?? true,
+      // Records from before Wallpaper Overlay existed never requested it.
+      wallpaperOverlayInstall:
+          json['wallpaper_overlay_install'] as bool? ?? false,
     );
   }
 
@@ -540,6 +566,7 @@ class DeploymentIntent {
   final bool displayRecall;
   final bool bgInfoInstall;
   final bool desktopShortcuts;
+  final bool wallpaperOverlayInstall;
 }
 
 class MonitoringReport {
@@ -578,6 +605,12 @@ class MonitoringPcResult {
     required this.bgInfoBackground,
     required this.bgInfoStartup,
     required this.bgInfoStartupMethod,
+    this.wallpaperOverlayDeployed = false,
+    this.wallpaperOverlayRenderer = false,
+    this.wallpaperOverlayConfig = false,
+    this.wallpaperOverlayBackground = false,
+    this.wallpaperOverlayStartup = false,
+    this.wallpaperOverlayStartupMethod = '',
     required this.audioDeviceCmdletsVersions,
     required this.displayConfigVersions,
     required this.audioConfiguration,
@@ -612,6 +645,18 @@ class MonitoringPcResult {
       bgInfoBackground: json['bginfo_background'] as bool? ?? false,
       bgInfoStartup: json['bginfo_startup'] as bool? ?? false,
       bgInfoStartupMethod: json['bginfo_startup_method'] as String? ?? '',
+      wallpaperOverlayDeployed:
+          json['wallpaper_overlay_deployed'] as bool? ?? false,
+      wallpaperOverlayRenderer:
+          json['wallpaper_overlay_renderer'] as bool? ?? false,
+      wallpaperOverlayConfig:
+          json['wallpaper_overlay_config'] as bool? ?? false,
+      wallpaperOverlayBackground:
+          json['wallpaper_overlay_background'] as bool? ?? false,
+      wallpaperOverlayStartup:
+          json['wallpaper_overlay_startup'] as bool? ?? false,
+      wallpaperOverlayStartupMethod:
+          json['wallpaper_overlay_startup_method'] as String? ?? '',
       audioDeviceCmdletsVersions: versions('audio_device_cmdlets_versions'),
       displayConfigVersions: versions('display_config_versions'),
       audioConfiguration: _parseMonitoredAudioConfiguration(
@@ -652,6 +697,12 @@ class MonitoringPcResult {
   final bool bgInfoBackground;
   final bool bgInfoStartup;
   final String bgInfoStartupMethod;
+  final bool wallpaperOverlayDeployed;
+  final bool wallpaperOverlayRenderer;
+  final bool wallpaperOverlayConfig;
+  final bool wallpaperOverlayBackground;
+  final bool wallpaperOverlayStartup;
+  final String wallpaperOverlayStartupMethod;
   final List<String> audioDeviceCmdletsVersions;
   final List<String> displayConfigVersions;
   final AudioConfigurationData? audioConfiguration;
@@ -791,6 +842,10 @@ bool isHealthyMonitoringResult(MonitoringPcResult result) {
       presentOrNotRequested(result.rebootShortcut, intent?.desktopShortcuts) &&
       presentOrNotRequested(result.bgInfoDeployed, intent?.bgInfoInstall) &&
       presentOrNotRequested(
+        result.wallpaperOverlayDeployed,
+        intent?.wallpaperOverlayInstall ?? false,
+      ) &&
+      presentOrNotRequested(
         result.audioDeviceCmdletsVersions.isNotEmpty,
         intent?.audioRecall,
       ) &&
@@ -822,6 +877,7 @@ const allDeploymentScriptNames = <String>[
   'InstallAudioDeviceCmdlets.ps1',
   'InstallDisplayConfig.ps1',
   'InstallBGInfo.ps1',
+  'InstallWallpaperOverlay.ps1',
   'Cleanup.ps1',
   'AddShortcuts.ps1',
 ];
@@ -952,6 +1008,10 @@ class DeploymentPage extends StatefulWidget {
     required this.webUrlLauncher,
     required this.updateChecker,
     required this.bgInfoAssetValidator,
+    this.wallpaperOverlayValidator = validateWallpaperOverlayFolder,
+    this.designerDirectoryPicker = pickWallpaperProfileDirectory,
+    this.imagePicker = pickWallpaperBackgroundImage,
+    this.wallpaperRendererFactory,
     required this.initialSettings,
     required this.logSummaryReader,
     required this.logCleaner,
@@ -967,6 +1027,10 @@ class DeploymentPage extends StatefulWidget {
   final WebUrlLauncher webUrlLauncher;
   final UpdateChecker updateChecker;
   final BgInfoAssetValidator bgInfoAssetValidator;
+  final WallpaperOverlayValidator wallpaperOverlayValidator;
+  final DirectoryPicker designerDirectoryPicker;
+  final WallpaperImagePicker imagePicker;
+  final WallpaperRendererFactory? wallpaperRendererFactory;
   final Map<String, dynamic>? initialSettings;
   final LogSummaryReader logSummaryReader;
   final LogCleaner logCleaner;
@@ -983,6 +1047,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
   final TextEditingController _targetsController = TextEditingController();
   final TextEditingController _targetsFileController = TextEditingController();
   final TextEditingController _bgInfoFolderController = TextEditingController();
+  final TextEditingController _wallpaperOverlayFolderController =
+      TextEditingController();
   final TextEditingController _backupFolderController = TextEditingController();
   final TextEditingController _deploymentHistoryFolderController =
       TextEditingController();
@@ -1004,6 +1070,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
   bool _audioRecall = true;
   bool _displayRecall = true;
   bool _bgInfoInstall = false;
+  bool _wallpaperOverlayInstall = false;
   bool _addDesktopShortcuts = true;
   bool _isRunning = false;
   bool _isMonitoring = false;
@@ -1047,6 +1114,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
   String _monitoringDeviceSearch = '';
   Timer? _settingsSaveTimer;
   bool _restoreBgInfoInstall = false;
+  bool _restoreWallpaperOverlayInstall = false;
   LogRetentionSetting _logRetentionSetting = LogRetentionSetting.forever;
   int _logStorageRevision = 0;
 
@@ -1081,6 +1149,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
     );
     _targetsController.text = settings?['direct_targets'] as String? ?? '';
     _bgInfoFolderController.text = settings?['bginfo_folder'] as String? ?? '';
+    _wallpaperOverlayFolderController.text =
+        settings?['wallpaper_overlay_folder'] as String? ?? '';
     _backupFolderController.text =
         settings?['backup_folder'] as String? ??
         _defaultBackupFolder(projectRoot);
@@ -1113,9 +1183,14 @@ class _DeploymentPageState extends State<DeploymentPage> {
     _displayRecall = settings?['display_recall'] as bool? ?? true;
     _addDesktopShortcuts = settings?['desktop_shortcuts'] as bool? ?? true;
     _restoreBgInfoInstall = settings?['bginfo_install'] as bool? ?? false;
+    _restoreWallpaperOverlayInstall =
+        settings?['wallpaper_overlay_install'] as bool? ?? false;
+    // Only one wallpaper tool may run; prefer the overlay.
+    if (_restoreWallpaperOverlayInstall) _restoreBgInfoInstall = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadTargetsFile(silent: true);
       _restoreBgInfoSetting();
+      _restoreWallpaperOverlaySetting();
       unawaited(_enforceLogRetention());
       unawaited(_checkForUpdates(startup: true));
     });
@@ -1126,6 +1201,18 @@ class _DeploymentPageState extends State<DeploymentPage> {
     final valid = await _validateCurrentBgInfoFolder();
     if (!mounted) return;
     setState(() => _bgInfoInstall = valid);
+    if (!valid) _scheduleSettingsSave();
+  }
+
+  Future<void> _restoreWallpaperOverlaySetting() async {
+    if (!_restoreWallpaperOverlayInstall || !mounted) return;
+    final valid = await _validateCurrentWallpaperOverlayFolder();
+    if (!mounted) return;
+    setState(() {
+      _wallpaperOverlayInstall = valid;
+      // Both set the wallpaper; a hand-edited settings file could enable both.
+      if (valid) _bgInfoInstall = false;
+    });
     if (!valid) _scheduleSettingsSave();
   }
 
@@ -1143,6 +1230,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     _targetsController.dispose();
     _targetsFileController.dispose();
     _bgInfoFolderController.dispose();
+    _wallpaperOverlayFolderController.dispose();
     _backupFolderController.dispose();
     _deploymentHistoryFolderController.dispose();
     _deploymentSearchController.dispose();
@@ -1167,6 +1255,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
       'bginfo_install': _bgInfoInstall,
       'desktop_shortcuts': _addDesktopShortcuts,
       'bginfo_folder': _bgInfoFolderController.text.trim(),
+      'wallpaper_overlay_install': _wallpaperOverlayInstall,
+      'wallpaper_overlay_folder': _wallpaperOverlayFolderController.text.trim(),
       'backup_folder': _backupFolderController.text.trim(),
       'deployment_history_folder': _deploymentHistoryFolderController.text
           .trim(),
@@ -2350,8 +2440,39 @@ class _DeploymentPageState extends State<DeploymentPage> {
       ),
     );
     if (enableAfterSelection && selected == true && mounted) {
-      setState(() => _bgInfoInstall = true);
-      _scheduleSettingsSave();
+      _enableBgInfo();
+    }
+  }
+
+  /// BGInfo and Wallpaper Overlay both set the wallpaper, so enabling one
+  /// turns the other off.
+  void _enableBgInfo() {
+    final replaced = _wallpaperOverlayInstall;
+    setState(() {
+      _bgInfoInstall = true;
+      _wallpaperOverlayInstall = false;
+    });
+    _scheduleSettingsSave();
+    if (replaced) {
+      _showActionNeededMessage(
+        'Wallpaper Overlay was turned off because BGInfo is now enabled. '
+        'Only one can set the wallpaper.',
+      );
+    }
+  }
+
+  void _enableWallpaperOverlay() {
+    final replaced = _bgInfoInstall;
+    setState(() {
+      _wallpaperOverlayInstall = true;
+      _bgInfoInstall = false;
+    });
+    _scheduleSettingsSave();
+    if (replaced) {
+      _showActionNeededMessage(
+        'BGInfo was turned off because Wallpaper Overlay is now enabled. '
+        'Deploying removes BGInfo from the target computers.',
+      );
     }
   }
 
@@ -2422,8 +2543,189 @@ class _DeploymentPageState extends State<DeploymentPage> {
       return;
     }
     if (!await _validateCurrentBgInfoFolder()) return;
-    setState(() => _bgInfoInstall = true);
+    _enableBgInfo();
+  }
+
+  Directory _wallpaperOverlayDirectory(String value) {
+    final directory = Directory(value);
+    if (directory.isAbsolute) return directory;
+    return Directory(
+      _join(
+        _join(_projectRootController.text.trim(), 'WallpaperOverlay'),
+        value,
+      ),
+    );
+  }
+
+  Future<bool> _selectWallpaperOverlayFolder() async {
+    final overlayRoot = Directory(
+      _join(_projectRootController.text.trim(), 'WallpaperOverlay'),
+    ).absolute;
+    final currentValue = _wallpaperOverlayFolderController.text.trim();
+    final initialDirectory = currentValue.isEmpty
+        ? overlayRoot.path
+        : _wallpaperOverlayDirectory(currentValue).absolute.path;
+    final selectedPath = await widget.directoryPicker(initialDirectory);
+    if (selectedPath == null || selectedPath.trim().isEmpty || !mounted) {
+      return false;
+    }
+
+    final selected = Directory(selectedPath).absolute;
+    final validation = await widget.wallpaperOverlayValidator(selected);
+    if (!validation.isValid) {
+      if (mounted) await _showWallpaperOverlayErrorDialog(validation);
+      return false;
+    }
+    setState(() => _wallpaperOverlayFolderController.text = selected.path);
     _scheduleSettingsSave();
+    return true;
+  }
+
+  Future<void> _openWallpaperDesigner() async {
+    final currentValue = _wallpaperOverlayFolderController.text.trim();
+    final projectRoot = _projectRootController.text.trim();
+    final savedFolder = await showWallpaperDesigner(
+      context,
+      projectRoot: projectRoot,
+      initialFolder: currentValue.isEmpty
+          ? null
+          : _wallpaperOverlayDirectory(currentValue).absolute.path,
+      defaultParent: Directory(_join(projectRoot, 'WallpaperOverlay'))
+          .absolute
+          .path,
+      directoryPicker: widget.designerDirectoryPicker,
+      imagePicker: widget.imagePicker,
+      rendererFactory: widget.wallpaperRendererFactory,
+    );
+    if (savedFolder == null || !mounted) return;
+    setState(() => _wallpaperOverlayFolderController.text = savedFolder);
+    _scheduleSettingsSave();
+  }
+
+  Future<void> _showWallpaperOverlayFolderDialog({
+    bool enableAfterSelection = false,
+  }) async {
+    final selected = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.info_outline),
+            SizedBox(width: 10),
+            Flexible(child: Text('Wallpaper overlay folder')),
+          ],
+        ),
+        content: const SelectableText(wallpaperOverlayFolderHelp),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton.icon(
+            key: const Key('wallpaperOverlayModalDesignerButton'),
+            onPressed: () {
+              Navigator.of(dialogContext).pop(false);
+              unawaited(_openWallpaperDesigner());
+            },
+            icon: const Icon(Icons.design_services_outlined),
+            label: const Text('Open designer'),
+          ),
+          FilledButton.icon(
+            key: const Key('wallpaperOverlayModalSelectButton'),
+            onPressed: () async {
+              final didSelect = await _selectWallpaperOverlayFolder();
+              if (didSelect && dialogContext.mounted) {
+                Navigator.of(dialogContext).pop(true);
+              }
+            },
+            icon: const Icon(Icons.folder_open),
+            label: const Text('Select folder'),
+          ),
+        ],
+      ),
+    );
+    if (enableAfterSelection && selected == true && mounted) {
+      _enableWallpaperOverlay();
+    }
+  }
+
+  Future<void> _showWallpaperOverlayErrorDialog(
+    WallpaperOverlayFolderValidation validation,
+  ) {
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.error_outline),
+            SizedBox(width: 10),
+            Flexible(child: Text('Wallpaper overlay folder needs attention')),
+          ],
+        ),
+        content: SizedBox(
+          width: 480,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Wallpaper Overlay remains disabled until this folder has a valid layout:',
+                ),
+                const SizedBox(height: 12),
+                SelectableText(
+                  validation.errors.map((error) => '• $error').join('\n'),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Fix the layout in the Wallpaper designer, then select the folder again.',
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton.icon(
+            key: const Key('wallpaperOverlayErrorDesignerButton'),
+            onPressed: () {
+              Navigator.of(dialogContext).pop();
+              unawaited(_openWallpaperDesigner());
+            },
+            icon: const Icon(Icons.design_services_outlined),
+            label: const Text('Open designer'),
+          ),
+          FilledButton(
+            key: const Key('wallpaperOverlayErrorCloseButton'),
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<bool> _validateCurrentWallpaperOverlayFolder() async {
+    final folderPath = _wallpaperOverlayFolderController.text.trim();
+    if (folderPath.isEmpty) return false;
+    final folder = _wallpaperOverlayDirectory(folderPath);
+    final validation = await widget.wallpaperOverlayValidator(folder);
+    if (validation.isValid) return true;
+    if (mounted) await _showWallpaperOverlayErrorDialog(validation);
+    return false;
+  }
+
+  Future<void> _setWallpaperOverlayInstall(bool value) async {
+    if (!value) {
+      setState(() => _wallpaperOverlayInstall = false);
+      _scheduleSettingsSave();
+      return;
+    }
+    if (_wallpaperOverlayFolderController.text.trim().isEmpty) {
+      await _showWallpaperOverlayFolderDialog(enableAfterSelection: true);
+      return;
+    }
+    if (!await _validateCurrentWallpaperOverlayFolder()) return;
+    _enableWallpaperOverlay();
   }
 
   Future<void> _loadTargetsFile({bool silent = false}) async {
@@ -2935,6 +3237,13 @@ class _DeploymentPageState extends State<DeploymentPage> {
       }
       if (!await _validateCurrentBgInfoFolder()) return null;
     }
+    if (_wallpaperOverlayInstall) {
+      if (_wallpaperOverlayFolderController.text.trim().isEmpty) {
+        await _showWallpaperOverlayFolderDialog();
+        return null;
+      }
+      if (!await _validateCurrentWallpaperOverlayFolder()) return null;
+    }
     if (targetsOverride == null &&
         _targetSource == TargetSource.direct &&
         directTargets.isEmpty) {
@@ -2994,6 +3303,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
             bgInfoInstall: _bgInfoInstall,
             desktopShortcuts: _addDesktopShortcuts,
             bgInfoFolder: _bgInfoFolderController.text.trim(),
+            wallpaperOverlayInstall: _wallpaperOverlayInstall,
+            wallpaperOverlayFolder: _wallpaperOverlayFolderController.text
+                .trim(),
           ),
         ),
       );
@@ -3077,6 +3389,13 @@ class _DeploymentPageState extends State<DeploymentPage> {
       }
       if (!await _validateCurrentBgInfoFolder()) return null;
     }
+    if (_wallpaperOverlayInstall) {
+      if (_wallpaperOverlayFolderController.text.trim().isEmpty) {
+        await _showWallpaperOverlayFolderDialog();
+        return null;
+      }
+      if (!await _validateCurrentWallpaperOverlayFolder()) return null;
+    }
 
     if (refreshDeploymentArea) {
       setState(() {
@@ -3105,6 +3424,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
             bgInfoInstall: _bgInfoInstall,
             desktopShortcuts: _addDesktopShortcuts,
             bgInfoFolder: _bgInfoFolderController.text.trim(),
+            wallpaperOverlayInstall: _wallpaperOverlayInstall,
+            wallpaperOverlayFolder: _wallpaperOverlayFolderController.text
+                .trim(),
           ),
         ),
       );
@@ -3755,6 +4077,21 @@ class _DeploymentPageState extends State<DeploymentPage> {
           ],
         ),
         actions: [
+          // Labelled when there's room; an icon with a tooltip otherwise.
+          if (MediaQuery.sizeOf(context).width >= 900)
+            TextButton.icon(
+              key: const Key('appBarWallpaperDesignerButton'),
+              onPressed: _controlsLocked ? null : _openWallpaperDesigner,
+              icon: const Icon(Icons.wallpaper_outlined),
+              label: const Text('Wallpaper designer'),
+            )
+          else
+            IconButton(
+              key: const Key('appBarWallpaperDesignerButton'),
+              onPressed: _controlsLocked ? null : _openWallpaperDesigner,
+              tooltip: 'Wallpaper designer',
+              icon: const Icon(Icons.wallpaper_outlined),
+            ),
           IconButton(
             key: const Key('checkForUpdatesButton'),
             onPressed:
@@ -4211,6 +4548,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
       MonitoringFilter.missingLogoutShortcut => 'Missing Log Out Shortcut',
       MonitoringFilter.missingRebootShortcut => 'Missing Reboot Shortcut',
       MonitoringFilter.missingBgInfo => 'Missing BGInfo Deployment',
+      MonitoringFilter.missingWallpaperOverlay =>
+        'Missing Wallpaper Overlay Deployment',
       MonitoringFilter.missingAudioDeviceCmdlets =>
         'Missing AudioDeviceCmdlets',
       MonitoringFilter.missingDisplayConfig => 'Missing DisplayConfig',
@@ -4259,6 +4598,11 @@ class _DeploymentPageState extends State<DeploymentPage> {
       present: result.bgInfoDeployed,
       intended: intent?.bgInfoInstall,
     );
+    final wallpaperOverlayStatus = _monitoringComponentStatus(
+      result,
+      present: result.wallpaperOverlayDeployed,
+      intended: intent?.wallpaperOverlayInstall ?? false,
+    );
     final audioModuleStatus = _monitoringComponentStatus(
       result,
       present: result.audioDeviceCmdletsVersions.isNotEmpty,
@@ -4276,6 +4620,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
       logoutStatus,
       rebootStatus,
       bgInfoStatus,
+      wallpaperOverlayStatus,
       audioModuleStatus,
       displayModuleStatus,
     ];
@@ -4304,6 +4649,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
         rebootStatus == MonitoringComponentStatus.missing,
       MonitoringFilter.missingBgInfo =>
         bgInfoStatus == MonitoringComponentStatus.missing,
+      MonitoringFilter.missingWallpaperOverlay =>
+        wallpaperOverlayStatus == MonitoringComponentStatus.missing,
       MonitoringFilter.missingAudioDeviceCmdlets =>
         audioModuleStatus == MonitoringComponentStatus.missing,
       MonitoringFilter.missingDisplayConfig =>
@@ -4506,6 +4853,18 @@ class _DeploymentPageState extends State<DeploymentPage> {
         'BGInfo background': _yesNo(result.bgInfoBackground),
         'BGInfo startup': _yesNo(result.bgInfoStartup),
         'BGInfo startup method': result.bgInfoStartupMethod,
+        'Wallpaper Overlay deployment': check(
+          result.wallpaperOverlayDeployed,
+          intent?.wallpaperOverlayInstall ?? false,
+        ),
+        'Wallpaper Overlay renderer': _yesNo(result.wallpaperOverlayRenderer),
+        'Wallpaper Overlay layout': _yesNo(result.wallpaperOverlayConfig),
+        'Wallpaper Overlay background': _yesNo(
+          result.wallpaperOverlayBackground,
+        ),
+        'Wallpaper Overlay startup': _yesNo(result.wallpaperOverlayStartup),
+        'Wallpaper Overlay startup method':
+            result.wallpaperOverlayStartupMethod,
         'Deployment requested audio recall': intent == null
             ? 'Unknown'
             : _yesNo(intent.audioRecall),
@@ -4515,6 +4874,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
         'Deployment requested BGInfo': intent == null
             ? 'Unknown'
             : _yesNo(intent.bgInfoInstall),
+        'Deployment requested Wallpaper Overlay': intent == null
+            ? 'Unknown'
+            : _yesNo(intent.wallpaperOverlayInstall),
         'Deployment requested shortcuts': intent == null
             ? 'Unknown'
             : _yesNo(intent.desktopShortcuts),
@@ -4886,6 +5248,18 @@ class _DeploymentPageState extends State<DeploymentPage> {
         : bgInfoStatus == MonitoringComponentStatus.notDeployed
         ? 'Not requested by the latest deployment.'
         : 'EXE ${_yesNo(result.bgInfoExecutable)} · profile ${_yesNo(result.bgInfoProfile)} · background ${_yesNo(result.bgInfoBackground)} · startup ${_yesNo(result.bgInfoStartup)}${result.bgInfoStartupMethod.isEmpty ? '' : ' (${result.bgInfoStartupMethod})'}';
+    final wallpaperOverlayStatus = _monitoringComponentStatus(
+      result,
+      present: result.wallpaperOverlayDeployed,
+      intended: intent?.wallpaperOverlayInstall ?? false,
+    );
+    final wallpaperOverlayDetail =
+        wallpaperOverlayStatus == MonitoringComponentStatus.unknown
+        ? 'Live details unavailable.'
+        : wallpaperOverlayStatus == MonitoringComponentStatus.notDeployed &&
+              !result.wallpaperOverlayRenderer
+        ? 'Not requested by the latest deployment.'
+        : 'Renderer ${_yesNo(result.wallpaperOverlayRenderer)} · layout ${_yesNo(result.wallpaperOverlayConfig)} · background ${_yesNo(result.wallpaperOverlayBackground)} · startup ${_yesNo(result.wallpaperOverlayStartup)}${result.wallpaperOverlayStartupMethod.isEmpty ? '' : ' (${result.wallpaperOverlayStartupMethod})'}';
     final buttonAction = operationRunning ? null : onMonitor;
 
     return Column(
@@ -5019,6 +5393,11 @@ class _DeploymentPageState extends State<DeploymentPage> {
               'BGInfo deployment',
               bgInfoStatus,
               detail: bgInfoDetail,
+            ),
+            _buildMonitorCheck(
+              'Wallpaper Overlay deployment',
+              wallpaperOverlayStatus,
+              detail: wallpaperOverlayDetail,
             ),
             _buildMonitorVersions(
               'AudioDeviceCmdlets',
@@ -5501,6 +5880,53 @@ class _DeploymentPageState extends State<DeploymentPage> {
               ],
             ),
             const SizedBox(height: 12),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const Key('wallpaperOverlayFolderField'),
+                    controller: _wallpaperOverlayFolderController,
+                    enabled: !_controlsLocked,
+                    readOnly: true,
+                    onTap: _controlsLocked
+                        ? null
+                        : _selectWallpaperOverlayFolder,
+                    decoration: InputDecoration(
+                      labelText: 'Wallpaper overlay folder',
+                      hintText: 'Select a folder or open the designer',
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        key: const Key('wallpaperOverlayFolderPickerButton'),
+                        tooltip: 'Select wallpaper overlay folder',
+                        onPressed: _controlsLocked
+                            ? null
+                            : _selectWallpaperOverlayFolder,
+                        icon: const Icon(Icons.folder_open),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: 'Open wallpaper designer',
+                  child: IconButton(
+                    key: const Key('wallpaperDesignerButton'),
+                    onPressed: _controlsLocked ? null : _openWallpaperDesigner,
+                    icon: const Icon(Icons.design_services_outlined),
+                  ),
+                ),
+                Tooltip(
+                  message: 'Wallpaper overlay folder help',
+                  child: IconButton(
+                    key: const Key('wallpaperOverlayHelpButton'),
+                    onPressed: _showWallpaperOverlayFolderDialog,
+                    icon: const Icon(Icons.help_outline),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
             TextField(
               key: const Key('workersField'),
               controller: _workersController,
@@ -5768,8 +6194,20 @@ class _DeploymentPageState extends State<DeploymentPage> {
               key: const Key('bgInfoSwitch'),
               contentPadding: EdgeInsets.zero,
               title: const Text('Install BGInfo'),
+              subtitle: const Text('Legacy. Turns off Wallpaper Overlay.'),
               value: _bgInfoInstall,
               onChanged: _controlsLocked ? null : _setBgInfoInstall,
+            ),
+            SwitchListTile(
+              key: const Key('wallpaperOverlaySwitch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Install Wallpaper Overlay'),
+              subtitle: const Text(
+                'Built-in BGInfo replacement. Turns off BGInfo and removes it '
+                'from targets.',
+              ),
+              value: _wallpaperOverlayInstall,
+              onChanged: _controlsLocked ? null : _setWallpaperOverlayInstall,
             ),
             Tooltip(
               message: shortcutsAvailable

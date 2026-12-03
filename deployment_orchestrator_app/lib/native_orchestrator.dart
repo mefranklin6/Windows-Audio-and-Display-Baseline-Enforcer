@@ -94,6 +94,50 @@ class ProcessCommandExecutor implements CommandExecutor {
   }
 }
 
+/// A long-running child process, such as the Wallpaper Overlay preview
+/// server. Like [CommandExecutor], this lets tests replace the real process.
+abstract interface class BackgroundProcess {
+  Future<int> get exitCode;
+
+  void kill();
+}
+
+typedef BackgroundProcessStarter = Future<BackgroundProcess> Function(
+  String executable,
+  List<String> arguments, {
+  required String workingDirectory,
+});
+
+Future<BackgroundProcess> startBackgroundProcess(
+  String executable,
+  List<String> arguments, {
+  required String workingDirectory,
+}) async {
+  final process = await Process.start(
+    executable,
+    arguments,
+    workingDirectory: workingDirectory,
+    runInShell: false,
+  );
+  return _IoBackgroundProcess(process);
+}
+
+class _IoBackgroundProcess implements BackgroundProcess {
+  _IoBackgroundProcess(this._process) {
+    // Unread output can fill its pipe and stall the process.
+    _process.stdout.listen((_) {});
+    _process.stderr.listen((_) {});
+  }
+
+  final Process _process;
+
+  @override
+  Future<int> get exitCode => _process.exitCode;
+
+  @override
+  void kill() => _process.kill();
+}
+
 class DeploymentOptions {
   const DeploymentOptions({
     required this.audioRecall,
@@ -101,6 +145,8 @@ class DeploymentOptions {
     required this.bgInfoInstall,
     required this.desktopShortcuts,
     required this.bgInfoFolder,
+    this.wallpaperOverlayInstall = false,
+    this.wallpaperOverlayFolder = '',
   });
 
   final bool audioRecall;
@@ -108,6 +154,11 @@ class DeploymentOptions {
   final bool bgInfoInstall;
   final bool desktopShortcuts;
   final String bgInfoFolder;
+
+  /// Installs Wallpaper Overlay, the built-in BGInfo replacement. Only one of
+  /// [bgInfoInstall] and [wallpaperOverlayInstall] should be enabled.
+  final bool wallpaperOverlayInstall;
+  final String wallpaperOverlayFolder;
 }
 
 class NativeOrchestrator {
@@ -244,6 +295,12 @@ class NativeOrchestrator {
         options!.bgInfoFolder.trim().isEmpty) {
       throw ArgumentError(
         'BGInfo folder cannot be empty when BGInfo is enabled.',
+      );
+    }
+    if (options?.wallpaperOverlayInstall == true &&
+        options!.wallpaperOverlayFolder.trim().isEmpty) {
+      throw ArgumentError(
+        'Wallpaper overlay folder cannot be empty when Wallpaper Overlay is enabled.',
       );
     }
   }
@@ -436,6 +493,10 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
       ('installer_scripts\\InstallAudioDeviceCmdlets.ps1', options.audioRecall),
       ('installer_scripts\\InstallDisplayConfig.ps1', options.displayRecall),
       ('installer_scripts\\InstallBGInfo.ps1', options.bgInfoInstall),
+      (
+        'installer_scripts\\InstallWallpaperOverlay.ps1',
+        options.wallpaperOverlayInstall,
+      ),
       ('installer_scripts\\Cleanup.ps1', true),
       ('installer_scripts\\AddShortcuts.ps1', options.desktopShortcuts),
     ];
@@ -455,6 +516,8 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
         pc,
         'false',
         if (script.toLowerCase().contains('bginfo')) options.bgInfoFolder,
+        if (script.toLowerCase().contains('wallpaperoverlay'))
+          options.wallpaperOverlayFolder,
       ]);
       final completed = await _safeRun(
         'powershell.exe',
@@ -678,6 +741,7 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
         'audio_recall': options.audioRecall,
         'display_recall': options.displayRecall,
         'bginfo_install': options.bgInfoInstall,
+        'wallpaper_overlay_install': options.wallpaperOverlayInstall,
         'desktop_shortcuts': options.desktopShortcuts,
       };
       await _writeJsonRecord(file, payload);
@@ -805,6 +869,12 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
       'bginfo_background': false,
       'bginfo_startup': false,
       'bginfo_startup_method': '',
+      'wallpaper_overlay_deployed': false,
+      'wallpaper_overlay_renderer': false,
+      'wallpaper_overlay_config': false,
+      'wallpaper_overlay_background': false,
+      'wallpaper_overlay_startup': false,
+      'wallpaper_overlay_startup_method': '',
       'audio_device_cmdlets_versions': <String>[],
       'display_config_versions': <String>[],
       'audio_configuration': null,

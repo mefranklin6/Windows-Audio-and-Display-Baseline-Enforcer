@@ -1,14 +1,20 @@
+import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:deployment_orchestrator_app/app_settings.dart';
 import 'package:deployment_orchestrator_app/configuration_backup.dart';
 import 'package:deployment_orchestrator_app/main.dart';
 import 'package:deployment_orchestrator_app/log_management.dart';
+import 'package:deployment_orchestrator_app/native_orchestrator.dart';
+import 'package:deployment_orchestrator_app/registry_browser.dart';
 import 'package:deployment_orchestrator_app/update_checker.dart';
+import 'package:deployment_orchestrator_app/wallpaper_designer.dart';
+import 'package:deployment_orchestrator_app/wallpaper_overlay.dart';
 
 class MemorySettingsStore implements SettingsStore {
   MemorySettingsStore([Map<String, dynamic>? initial])
@@ -32,6 +38,8 @@ DeploymentOrchestratorApp testApp({
   WebUrlLauncher? webUrlLauncher,
   UpdateChecker? updateChecker,
   BgInfoAssetValidator? bgInfoAssetValidator,
+  WallpaperOverlayValidator? wallpaperOverlayValidator,
+  WallpaperRendererFactory? wallpaperRendererFactory,
   SettingsStore? settingsStore,
   LogCleaner? logCleaner,
 }) {
@@ -49,6 +57,8 @@ DeploymentOrchestratorApp testApp({
           downloadUrl: null,
         ),
     bgInfoAssetValidator: bgInfoAssetValidator,
+    wallpaperOverlayValidator: wallpaperOverlayValidator,
+    wallpaperRendererFactory: wallpaperRendererFactory,
     settingsStore: settingsStore ?? MemorySettingsStore(),
     logSummaryReader: (_) async =>
         const LogStorageSummary(bytes: 0, fileCount: 0),
@@ -60,6 +70,99 @@ DeploymentOrchestratorApp testApp({
           failedFiles: 0,
         ),
   );
+}
+
+// A 1x1 transparent PNG, so preview tests can decode a real image.
+// (Written by System.Drawing; every chunk checksum is valid.)
+const _tinyPng = <int>[
+  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, //
+  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+  0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00,
+  0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC,
+  0x61, 0x05, 0x00, 0x00, 0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00,
+  0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7, 0x6F, 0xA8, 0x64, 0x00,
+  0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0x60, 0x00,
+  0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0xAA, 0xD5, 0xC8, 0x51, 0x00, 0x00,
+  0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// Answers the execution policy check and preview renders without PowerShell.
+class FakeRendererExecutor implements CommandExecutor {
+  FakeRendererExecutor({this.layoutJson, this.registry = const {}});
+
+  final List<List<String>> calls = [];
+
+  /// Block layout printed after a preview, as the real renderer does.
+  final String? layoutJson;
+
+  /// `reg.exe query` output by key (Registry Editor form); others are missing.
+  final Map<String, String> registry;
+
+  /// How many text blocks each preview was asked to draw.
+  final List<int> previewBlockCounts = [];
+
+  @override
+  bool get isCancelled => false;
+
+  @override
+  void cancel() {}
+
+  @override
+  Future<CommandResult> run(
+    String executable,
+    List<String> arguments, {
+    required String workingDirectory,
+  }) async {
+    calls.add(arguments);
+    if (executable == 'reg.exe') {
+      final listing = registry[arguments[1]];
+      return listing == null
+          ? const CommandResult(
+              exitCode: 1,
+              stderr:
+                  'ERROR: The system was unable to find the specified '
+                  'registry key or value.',
+            )
+          : CommandResult(exitCode: 0, stdout: listing);
+    }
+    final output = arguments.indexOf('-PreviewOutput');
+    if (output >= 0) {
+      final config = File(arguments[arguments.indexOf('-ConfigPath') + 1]);
+      previewBlockCounts.add(
+        ((jsonDecode(config.readAsStringSync()) as Map)['blocks'] as List)
+            .length,
+      );
+      File(arguments[output + 1]).writeAsBytesSync(_tinyPng);
+      return CommandResult(
+        exitCode: 0,
+        stdout: 'INFO: Preview written\n${layoutJson ?? ''}',
+      );
+    }
+    return const CommandResult(exitCode: 0);
+  }
+}
+
+/// Removes a designer test's temp folder. A preview read can still be in
+/// flight when the test ends, holding the image file open; its steps run on
+/// the test's fake clock, so pump between attempts to let it finish and close
+/// the file.
+Future<void> _deleteWorkFolder(WidgetTester tester, Directory work) async {
+  await tester.pumpWidget(const SizedBox.shrink());
+  for (var attempt = 0; ; attempt++) {
+    final error = await tester.runAsync(() async {
+      try {
+        if (await work.exists()) await work.delete(recursive: true);
+        return null;
+      } on FileSystemException catch (error) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        return error;
+      }
+    });
+    if (error == null) return;
+    if (attempt >= 40) throw error;
+    await tester.pump(const Duration(milliseconds: 50));
+  }
 }
 
 void main() {
@@ -848,6 +951,9 @@ void main() {
 
     await tester.pumpWidget(testApp());
     await tester.pump();
+    // Font metrics differ between machines, so the button may sit below the fold.
+    await tester.ensureVisible(find.byKey(const Key('uninstallButton')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('uninstallButton')));
     await tester.pumpAndSettle();
 
@@ -872,6 +978,8 @@ void main() {
         }),
       ),
     );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('deployButton')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('deployButton')));
     await tester.pumpAndSettle();
@@ -1257,5 +1365,1060 @@ void main() {
     });
 
     expect(report.pcs.single.isUninstalled, isTrue);
+  });
+
+  testWidgets('asks for a folder before enabling Wallpaper Overlay', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      testApp(
+        directoryPicker: (initial) async => '$initial\\Fall',
+        wallpaperOverlayValidator: (_) async =>
+            const WallpaperOverlayFolderValidation([]),
+      ),
+    );
+    await tester.pump();
+
+    await tester.ensureVisible(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.tap(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.pumpAndSettle();
+    expect(find.text(wallpaperOverlayFolderHelp), findsOneWidget);
+    expect(
+      find.byKey(const Key('wallpaperOverlayModalDesignerButton')),
+      findsOneWidget,
+    );
+
+    await tester.tap(
+      find.byKey(const Key('wallpaperOverlayModalSelectButton')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<SwitchListTile>(
+            find.byKey(const Key('wallpaperOverlaySwitch')),
+          )
+          .value,
+      isTrue,
+    );
+  });
+
+  testWidgets('keeps an invalid Wallpaper Overlay folder disabled', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      testApp(
+        settingsStore: MemorySettingsStore({
+          'wallpaper_overlay_folder': r'C:\Profiles\Broken',
+        }),
+        wallpaperOverlayValidator: (_) async =>
+            const WallpaperOverlayFolderValidation([
+              'Add wallpaper_overlay.json to the folder.',
+            ]),
+      ),
+    );
+    await tester.pump();
+
+    await tester.ensureVisible(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.tap(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Wallpaper overlay folder needs attention'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('• Add wallpaper_overlay.json to the folder.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('wallpaperOverlayErrorCloseButton')));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<SwitchListTile>(
+            find.byKey(const Key('wallpaperOverlaySwitch')),
+          )
+          .value,
+      isFalse,
+    );
+  });
+
+  testWidgets('BGInfo and Wallpaper Overlay are mutually exclusive', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final store = MemorySettingsStore({
+      'bginfo_install': true,
+      'bginfo_folder': r'C:\BGInfo\Old',
+      'wallpaper_overlay_folder': r'C:\Profiles\Fall',
+    });
+
+    await tester.pumpWidget(
+      testApp(
+        settingsStore: store,
+        bgInfoAssetValidator: (_) async => const BgInfoFolderValidation.valid(),
+        wallpaperOverlayValidator: (_) async =>
+            const WallpaperOverlayFolderValidation([]),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    bool switchValue(String key) =>
+        tester.widget<SwitchListTile>(find.byKey(Key(key))).value;
+    expect(switchValue('bgInfoSwitch'), isTrue);
+
+    await tester.ensureVisible(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.tap(find.byKey(const Key('wallpaperOverlaySwitch')));
+    await tester.pumpAndSettle();
+    expect(switchValue('wallpaperOverlaySwitch'), isTrue);
+    expect(switchValue('bgInfoSwitch'), isFalse);
+    expect(
+      find.textContaining('BGInfo was turned off because Wallpaper Overlay'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('persistentMessageCloseButton')));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.byKey(const Key('bgInfoSwitch')));
+    await tester.tap(find.byKey(const Key('bgInfoSwitch')));
+    await tester.pumpAndSettle();
+    expect(switchValue('bgInfoSwitch'), isTrue);
+    expect(switchValue('wallpaperOverlaySwitch'), isFalse);
+
+    await tester.pump(const Duration(seconds: 2));
+    expect(store.value?['bginfo_install'], isTrue);
+    expect(store.value?['wallpaper_overlay_install'], isFalse);
+    expect(store.value?['wallpaper_overlay_folder'], r'C:\Profiles\Fall');
+  });
+
+  testWidgets('prefers Wallpaper Overlay when settings enable both', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      testApp(
+        settingsStore: MemorySettingsStore({
+          'bginfo_install': true,
+          'bginfo_folder': r'C:\BGInfo\Old',
+          'wallpaper_overlay_install': true,
+          'wallpaper_overlay_folder': r'C:\Profiles\Fall',
+        }),
+        bgInfoAssetValidator: (_) async => const BgInfoFolderValidation.valid(),
+        wallpaperOverlayValidator: (_) async =>
+            const WallpaperOverlayFolderValidation([]),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    bool switchValue(String key) =>
+        tester.widget<SwitchListTile>(find.byKey(Key(key))).value;
+    expect(switchValue('wallpaperOverlaySwitch'), isTrue);
+    expect(switchValue('bgInfoSwitch'), isFalse);
+  });
+
+  testWidgets('wallpaper designer previews with the renderer at 200% text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final executor = FakeRendererExecutor();
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-test-'),
+    );
+    addTearDown(() => _deleteWorkFolder(tester, work!));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    // The preview runs real file I/O, so give it real time until it settles.
+    String previewStatus() => tester
+        .widget<Text>(find.byKey(const Key('designerPreviewStatus')))
+        .data!;
+    for (var i = 0; i < 100; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 700));
+      if (previewStatus() == 'Preview updated.') break;
+    }
+
+    expect(tester.takeException(), isNull);
+    expect(previewStatus(), 'Preview updated.');
+    expect(find.byKey(const Key('designerPreviewImage')), findsOneWidget);
+    expect(
+      executor.calls.any((call) => call.contains('-Command')),
+      isTrue,
+      reason: 'checks the execution policy before rendering',
+    );
+    final previewCall = executor.calls.firstWhere(
+      (call) => call.contains('-PreviewOutput'),
+    );
+    expect(previewCall, contains('-AssetDirectory'));
+
+    // Editing a line marks the layout unsaved; an unknown field pauses preview.
+    await tester.ensureVisible(find.byKey(const Key('designerBlockText-0')));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const Key('designerBlockText-0')),
+      'Hello {Nobody}',
+    );
+    await tester.pump();
+    expect(find.textContaining('Wallpaper designer (unsaved)'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(find.textContaining('Preview paused'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('designerProblems')));
+    await tester.pump();
+    expect(find.textContaining('uses {Nobody}'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('wallpaper designer moves and resizes blocks in the preview', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    // Boxes that match the starter layout at 1920 x 1080: a centered block
+    // 8% above the middle, and a bottom-right block 2.5% / 6% from the edges.
+    final executor = FakeRendererExecutor(
+      layoutJson:
+          '{"width":1920,"height":1080,"blocks":['
+          '{"left":760,"top":378.6,"width":400,"height":150},'
+          '{"left":1600,"top":850,"width":272,"height":165.2}]}',
+    );
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-drag-test-'),
+    );
+    addTearDown(() => _deleteWorkFolder(tester, work!));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    for (var i = 0; i < 100; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 700));
+      if (find
+          .byKey(const Key('designerPreviewBlock-1'))
+          .evaluate()
+          .isNotEmpty) {
+        break;
+      }
+    }
+    expect(find.byKey(const Key('designerPreviewBlock-0')), findsOneWidget);
+    expect(find.byKey(const Key('designerPreviewBlock-1')), findsOneWidget);
+
+    String field(String label, int index) => tester
+        .widget<TextField>(find.widgetWithText(TextField, label).at(index))
+        .controller!
+        .text;
+
+    // Selecting a block shows resize handles and highlights its card.
+    await tester.tap(find.byKey(const Key('designerPreviewBlock-0')));
+    await tester.pump();
+    expect(find.text('Text block 1 (selected)'), findsOneWidget);
+    expect(find.byKey(const Key('designerResizeHandleBottomRight')), findsOne);
+
+    // + resizes by 5% around the anchor, so a centered block stays centered.
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.pump();
+    // Line sizes show in each line's style summary.
+    expect(find.textContaining(' · 3.15% · '), findsOneWidget);
+    expect(find.textContaining(' · 9.45% · '), findsOneWidget);
+    expect(field('Offset X %', 0), '0');
+    expect(field('Offset Y %', 0), '-8');
+    expect(find.byKey(const Key('blockAnchor-0-center')), findsOneWidget);
+
+    // Arrow keys nudge by 0.1% (1% with Shift). Moving the block makes it
+    // Custom: its offsets become the top-center point (it is center aligned)
+    // measured from the screen's top-left corner. The box is now 420 x 157.5
+    // at (750, 374.85).
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    expect(find.byKey(const Key('blockAnchor-0-custom')), findsOneWidget);
+    expect(field('Offset X %', 0), '49.9');
+    expect(field('Offset Y %', 0), '34.71');
+    expect(find.byKey(const Key('blockResetOffsets-0')), findsNothing);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(field('Offset Y %', 0), '35.71');
+
+    // Dragging a corner scales every line in the block together.
+    await tester.drag(
+      find.byKey(const Key('designerResizeHandleBottomRight')),
+      const Offset(80, 40),
+    );
+    await tester.pump();
+    double lineSize(int line) {
+      final summary = tester
+          .widget<Text>(
+            find.descendant(
+              of: find.byKey(Key('designerLineStyle-0-$line')),
+              matching: find.textContaining('% · '),
+            ),
+          )
+          .data!;
+      return double.parse(RegExp(r' · ([\d.]+)% · ').firstMatch(summary)![1]!);
+    }
+
+    final first = lineSize(0);
+    final second = lineSize(1);
+    expect(first, greaterThan(3.15));
+    expect(second / first, closeTo(3, 0.05));
+
+    // Dragging the bottom-right block makes it Custom too. It is right
+    // aligned, so its offsets are its top-right corner.
+    final scale =
+        tester.getSize(find.byKey(const Key('designerPreviewImage'))).width /
+        1920;
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byKey(const Key('designerPreviewBlock-1'))),
+    );
+    // Movement counts from the press, including the drag threshold.
+    await gesture.moveBy(const Offset(-40, 0));
+    await gesture.moveBy(const Offset(-60, -50));
+    await tester.pump();
+    // While dragging, the moved pixels follow the pointer.
+    expect(find.text('Text block 2 (selected)'), findsOneWidget);
+    await gesture.up();
+    await tester.pump();
+    final offsetX = double.parse(field('Offset X %', 1));
+    final offsetY = double.parse(field('Offset Y %', 1));
+    expect(
+      offsetX,
+      closeTo(1872 / 1920 * 100 - 100 / scale / 1920 * 100, 0.05),
+    );
+    expect(offsetY, closeTo(850 / 1080 * 100 - 50 / scale / 1080 * 100, 0.05));
+    expect(find.byKey(const Key('blockAnchor-1-custom')), findsOneWidget);
+    expect(find.textContaining('Wallpaper designer (unsaved)'), findsOneWidget);
+
+    // Picking a position again snaps the block back to it.
+    final bottomRight = find.byKey(
+      const Key('blockAnchorOption-1-bottomRight'),
+    );
+    await tester.ensureVisible(bottomRight);
+    await tester.pump();
+    await tester.tap(bottomRight);
+    await tester.pump();
+    expect(find.byKey(const Key('blockAnchor-1-bottomRight')), findsOneWidget);
+    expect(field('Offset X %', 1), '0');
+    expect(field('Offset Y %', 1), '0');
+    expect(find.byKey(const Key('blockResetOffsets-1')), findsOneWidget);
+    // Let the double-click timer from the first tap run out.
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('wallpaper designer fits a narrow window at 200% text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(900, 900);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final executor = FakeRendererExecutor(
+      layoutJson:
+          '{"width":1920,"height":1080,"blocks":['
+          '{"left":760,"top":378.6,"width":400,"height":150},'
+          '{"left":1600,"top":850,"width":272,"height":165.2}]}',
+    );
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-narrow-test-'),
+    );
+    addTearDown(() => _deleteWorkFolder(tester, work!));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    for (var i = 0; i < 100; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      if (find
+          .byKey(const Key('designerPreviewBlock-1'))
+          .evaluate()
+          .isNotEmpty) {
+        break;
+      }
+    }
+    expect(find.byKey(const Key('designerPreviewImage')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('designerPreviewBlock-0')));
+    await tester.pump();
+    expect(find.byKey(const Key('designerBlockDelete')), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('wallpaper designer reveals, duplicates, removes and undoes', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final executor = FakeRendererExecutor(
+      layoutJson:
+          '{"width":1920,"height":1080,"blocks":['
+          '{"left":760,"top":378.6,"width":400,"height":150},'
+          '{"left":1600,"top":850,"width":272,"height":165.2}]}',
+    );
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-ux-test-'),
+    );
+    addTearDown(() => _deleteWorkFolder(tester, work!));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    Future<void> settlePreview() async {
+      for (var i = 0; i < 100; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        if (find
+            .byKey(const Key('designerPreviewBlock-1'))
+            .evaluate()
+            .isNotEmpty) {
+          return;
+        }
+      }
+    }
+
+    await settlePreview();
+    final editor = tester.getRect(find.byKey(const Key('designerEditor')));
+
+    // Selecting a block in the preview scrolls its card into view.
+    expect(
+      tester.getTopLeft(find.text('Text block 2')).dy,
+      greaterThan(editor.bottom),
+      reason: 'the second card starts below the visible editor',
+    );
+    await tester.tap(find.byKey(const Key('designerPreviewBlock-1')));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 150));
+    }
+    final header = tester.getTopLeft(find.text('Text block 2 (selected)')).dy;
+    expect(header, greaterThanOrEqualTo(editor.top));
+    expect(header, lessThan(editor.bottom - 100));
+
+    // The block toolbar removes it; Undo and Redo step through the change.
+    expect(find.text('Text blocks (2)'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('designerBlockDelete')));
+    await tester.pump();
+    expect(find.text('Text blocks (1)'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('designerUndoButton')));
+    await tester.pump();
+    expect(find.text('Text blocks (2)'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('designerRedoButton')));
+    await tester.pump();
+    expect(find.text('Text blocks (1)'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(find.text('Text blocks (2)'), findsOneWidget);
+
+    // Ctrl+D duplicates the selected block as a Custom block just after it.
+    await settlePreview();
+    await tester.tap(find.byKey(const Key('designerPreviewBlock-0')));
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyD);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Text blocks (3)'), findsOneWidget);
+    expect(find.text('Text block 2 (selected)'), findsOneWidget);
+    expect(find.byKey(const Key('blockAnchor-1-custom')), findsOneWidget);
+
+    // The preview can be drawn at other screen shapes, such as 4:3.
+    await tester.tap(find.text('4:3'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    for (var i = 0; i < 20; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    final sizes = [
+      for (final call in executor.calls)
+        if (call.contains('-PreviewWidth'))
+          '${call[call.indexOf('-PreviewWidth') + 1]}x'
+              '${call[call.indexOf('-PreviewHeight') + 1]}',
+    ];
+    expect(sizes, contains('1440x1080'));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('wallpaper designer starts with fields collapsed and picks '
+      'colors from a wheel', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final executor = FakeRendererExecutor();
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-color-test-'),
+    );
+    addTearDown(() => _deleteWorkFolder(tester, work!));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    // The preview spinner never settles, so pump a fixed time instead.
+    Future<void> settle() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+    }
+
+    await settle();
+
+    // Fields start collapsed, with their names in the summary.
+    expect(find.byKey(const Key('designerAddFieldButton')), findsNothing);
+    expect(find.textContaining('{UserName}'), findsWidgets);
+    await tester.tap(find.textContaining('Fields ('));
+    await tester.pump();
+    expect(find.byKey(const Key('designerAddFieldButton')), findsOneWidget);
+
+    String backgroundText() => tester
+        .widget<TextField>(find.byKey(const Key('designerBackgroundColor')))
+        .controller!
+        .text;
+    expect(backgroundText(), '#1F3A5F');
+
+    // The wheel picks hue and saturation; brightness is kept.
+    final open = find.byTooltip('Open the color picker for background color');
+    await tester.ensureVisible(open);
+    await tester.tap(open);
+    await settle();
+    expect(find.byKey(const Key('colorPickerOpacity')), findsNothing);
+    final wheel = tester.getRect(find.byKey(const Key('colorPickerWheel')));
+    await tester.tapAt(wheel.centerRight - const Offset(1, 0));
+    await tester.pump();
+    String hex() => tester
+        .widget<TextField>(find.byKey(const Key('colorPickerHex')))
+        .controller!
+        .text;
+    double slider(String key) =>
+        tester.widget<Slider>(find.byKey(Key(key))).value;
+    expect(slider('colorPickerHue'), closeTo(0, 1));
+    expect(slider('colorPickerSaturation'), greaterThan(98));
+    expect(slider('colorPickerBrightness'), closeTo(37.3, 0.1));
+    expect(hex(), startsWith('#5F0'));
+
+    // Cancel changes nothing.
+    await tester.tap(find.byKey(const Key('colorPickerCancel')));
+    await settle();
+    expect(backgroundText(), '#1F3A5F');
+
+    // A preset, then Apply, sets the color as one undoable step.
+    await tester.tap(open);
+    await settle();
+    await tester.tap(find.byKey(const Key('colorPickerPreset-#FFD700')));
+    await tester.pump();
+    expect(hex(), '#FFD700');
+    await tester.tap(find.byKey(const Key('colorPickerApply')));
+    await settle();
+    expect(backgroundText(), '#FFD700');
+    await tester.tap(find.byKey(const Key('designerUndoButton')));
+    await tester.pump();
+    expect(backgroundText(), '#1F3A5F');
+
+    // Text colors also offer opacity, written as #AARRGGBB. They are in each
+    // line's style row, which opens with a click.
+    final firstLineStyle = find.byKey(const Key('designerLineStyle-0-0'));
+    await tester.ensureVisible(firstLineStyle);
+    await tester.tap(firstLineStyle);
+    await tester.pump();
+    final textPicker = find.byTooltip('Open the color picker for text color');
+    await tester.ensureVisible(textPicker.first);
+    await tester.tap(textPicker.first);
+    await settle();
+    expect(find.byKey(const Key('colorPickerOpacity')), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('colorPickerHex')),
+      '#80FF0000',
+    );
+    await tester.pump();
+    expect(
+      tester.widget<Slider>(find.byKey(const Key('colorPickerOpacity'))).value,
+      closeTo(50.2, 0.1),
+    );
+    await tester.tap(find.byKey(const Key('colorPickerApply')));
+    await settle();
+    expect(find.text('#80FF0000'), findsOneWidget);
+
+    // Readability: blur behind the text, and a box with its own opacity.
+    final blur = find.byKey(const Key('blockBlur-0'));
+    await tester.ensureVisible(blur);
+    await tester.pump();
+    expect(tester.widget<Slider>(blur).value, 0);
+    tester.widget<Slider>(blur).onChanged!(60);
+    await tester.pump();
+    expect(tester.widget<Slider>(blur).value, 60);
+    expect(find.byKey(const Key('blockBoxOpacity-0')), findsNothing);
+    final box = find.byKey(const Key('blockBox-0'));
+    await tester.ensureVisible(box);
+    await tester.tap(box);
+    await tester.pump();
+    final opacity = find.byKey(const Key('blockBoxOpacity-0'));
+    expect(tester.widget<Slider>(opacity).value, 50);
+    expect(find.text('Box color'), findsWidgets);
+    tester.widget<Slider>(opacity).onChanged!(75);
+    await tester.pump();
+    expect(tester.widget<Slider>(opacity).value, 75);
+    // Each setting is its own Undo step.
+    await tester.tap(find.byKey(const Key('designerUndoButton')));
+    await tester.pump();
+    expect(tester.widget<Slider>(opacity).value, 50);
+    await tester.tap(find.byKey(const Key('designerUndoButton')));
+    await tester.pump();
+    expect(opacity, findsNothing);
+    await tester.tap(find.byKey(const Key('designerUndoButton')));
+    await tester.pump();
+    expect(tester.widget<Slider>(blur).value, 0);
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('dragging a block over another keeps the dragged one selected', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final executor = FakeRendererExecutor(
+      layoutJson:
+          '{"width":1920,"height":1080,"blocks":['
+          '{"left":760,"top":378.6,"width":400,"height":150},'
+          '{"left":1600,"top":850,"width":272,"height":165.2}]}',
+    );
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-order-test-'),
+    );
+    addTearDown(() => _deleteWorkFolder(tester, work!));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    for (var i = 0; i < 100; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 700));
+      if (find
+          .byKey(const Key('designerPreviewBlock-1'))
+          .evaluate()
+          .isNotEmpty) {
+        break;
+      }
+    }
+
+    // Drag block 1 so it covers block 2, which comes later in the layout.
+    final target = tester.getCenter(
+      find.byKey(const Key('designerPreviewBlock-1')),
+    );
+    final start = tester.getCenter(
+      find.byKey(const Key('designerPreviewBlock-0')),
+    );
+    final first = await tester.startGesture(start);
+    await first.moveBy(const Offset(0, 20));
+    await first.moveTo(target);
+    await first.up();
+    await tester.pump();
+    expect(find.text('Text block 1 (selected)'), findsOneWidget);
+
+    // Pressing on the overlap grabs the selected block, not the one below.
+    final second = await tester.startGesture(target);
+    await second.moveBy(const Offset(-30, 0));
+    await tester.pump();
+    expect(find.text('Text block 1 (selected)'), findsOneWidget);
+    expect(find.text('Text block 2 (selected)'), findsNothing);
+    await second.up();
+    await tester.pump();
+    expect(find.text('Text block 1 (selected)'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('wallpaper designer edits text in the preview and picks fonts', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final executor = FakeRendererExecutor(
+      layoutJson:
+          '{"width":1920,"height":1080,"blocks":['
+          '{"left":760,"top":378.6,"width":400,"height":150},'
+          '{"left":1600,"top":850,"width":272,"height":165.2}]}',
+    );
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-edit-test-'),
+    );
+    addTearDown(() => _deleteWorkFolder(tester, work!));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    Future<void> settlePreview(int renders) async {
+      for (var i = 0; i < 100; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        if (executor.previewBlockCounts.length >= renders &&
+            find
+                .byKey(const Key('designerPreviewBlock-1'))
+                .evaluate()
+                .isNotEmpty) {
+          return;
+        }
+      }
+    }
+
+    await settlePreview(1);
+    expect(executor.previewBlockCounts.last, 2);
+
+    // Double-click a block to type in it; the preview leaves that block out.
+    final block = find.byKey(const Key('designerPreviewBlock-0'));
+    await tester.tap(block);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(block);
+    await tester.pump();
+    final editor = find.byKey(const Key('designerInlineEditor'));
+    expect(editor, findsOneWidget);
+    final rendersBefore = executor.previewBlockCounts.length;
+    await settlePreview(rendersBefore + 1);
+    expect(executor.previewBlockCounts.last, 1);
+
+    // Each line typed becomes a block line; new lines copy the last style.
+    await tester.enterText(editor, 'Hello\nSecond line\nThird');
+    await tester.pump();
+    String blockText() => tester
+        .widget<TextField>(find.byKey(const Key('designerBlockText-0')))
+        .controller!
+        .text;
+    expect(blockText(), 'Hello\nSecond line\nThird');
+    expect(find.byKey(const Key('designerLineStyle-0-2')), findsOneWidget);
+    expect(find.textContaining('Wallpaper designer (unsaved)'), findsOneWidget);
+
+    // Escape finishes, and the block is drawn again.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(editor, findsNothing);
+    final rendersAfter = executor.previewBlockCounts.length;
+    await settlePreview(rendersAfter + 1);
+    expect(executor.previewBlockCounts.last, 2);
+
+    // Removing lines in the preview removes them from the block.
+    await tester.tap(block);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(block);
+    await tester.pump();
+    await tester.enterText(editor, 'Only line');
+    await tester.pump();
+    expect(blockText(), 'Only line');
+    expect(find.byKey(const Key('designerLineStyle-0-1')), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+
+    // Standard fonts are listed; others can be typed. (The preview spinner
+    // never settles under fake time, so pump fixed durations.)
+    await settlePreview(executor.previewBlockCounts.length + 1);
+    Future<void> settleMenu() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    final font = find.byKey(const Key('designerLineFont-0-0'));
+    await tester.ensureVisible(font);
+    await tester.pump();
+    await tester.tap(font);
+    await settleMenu();
+    await tester.tap(find.text('Georgia').last);
+    await settleMenu();
+    expect(
+      find.descendant(of: font, matching: find.text('Georgia')),
+      findsOneWidget,
+    );
+    await tester.tap(font);
+    await settleMenu();
+    await tester.tap(find.text('Other font…').last);
+    await settleMenu();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Font name'),
+      'Contoso Sans',
+    );
+    await tester.pump();
+    expect(
+      find.descendant(of: font, matching: find.text('Other font…')),
+      findsOneWidget,
+    );
+
+    // Typing several lines in the side panel adds lines that copy the style
+    // of the line above; each line's style row can be expanded.
+    final text = find.byKey(const Key('designerBlockText-0'));
+    await tester.ensureVisible(text);
+    await tester.enterText(text, 'First\nSecond');
+    await tester.pump();
+    final secondStyle = find.byKey(const Key('designerLineStyle-0-1'));
+    expect(secondStyle, findsOneWidget);
+    expect(find.textContaining('Contoso Sans ·'), findsNWidgets(2));
+    expect(find.byKey(const Key('designerLineFont-0-1')), findsNothing);
+    await tester.ensureVisible(secondStyle);
+    await tester.tap(secondStyle);
+    await tester.pump();
+    expect(find.byKey(const Key('designerLineFont-0-1')), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('registry browser navigates like Registry Editor', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1400, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final executor = FakeRendererExecutor(
+      registry: {
+        r'HKEY_LOCAL_MACHINE\SOFTWARE':
+            '\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\r\n'
+            'HKEY_LOCAL_MACHINE\\SOFTWARE\\Contoso\r\n'
+            'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\r\n',
+        r'HKEY_LOCAL_MACHINE\SOFTWARE\Contoso':
+            '\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Contoso\r\n'
+            '    (Default)    REG_SZ    \r\n'
+            '    AssetTag    REG_SZ    A-1234\r\n'
+            '    Build Number    REG_DWORD    0x2a\r\n\r\n'
+            'HKEY_LOCAL_MACHINE\\SOFTWARE\\Contoso\\Inventory\r\n',
+        r'HKEY_LOCAL_MACHINE\SOFTWARE\Contoso\Inventory': '\r\n',
+      },
+    );
+    RegistryBrowserResult? picked;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async {
+              picked = await showRegistryBrowser(
+                context,
+                executor: executor,
+                // Missing on this PC, so it opens the nearest parent.
+                path: r'SOFTWARE\Missing\Key',
+              );
+            },
+            child: const Text('Browse'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Browse'));
+    await tester.pumpAndSettle();
+    String location() =>
+        tester.widget<Text>(find.byKey(const Key('registryLocation'))).data!;
+    expect(location(), r'HKEY_LOCAL_MACHINE\SOFTWARE');
+    expect(find.byKey(const Key('registrySubkey-Contoso')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('registrySubkey-Contoso')));
+    await tester.pumpAndSettle();
+    expect(location(), r'HKEY_LOCAL_MACHINE\SOFTWARE\Contoso');
+    expect(find.byKey(const Key('registryValue-(Default)')), findsOneWidget);
+    expect(find.byKey(const Key('registryValue-Build Number')), findsOneWidget);
+    expect(find.textContaining('A-1234'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.byKey(const Key('registryUseValueButton')))
+          .onPressed,
+      isNull,
+      reason: 'a value must be selected first',
+    );
+
+    // Paste an address, then go back up.
+    await tester.enterText(
+      find.byKey(const Key('registryAddress')),
+      r'Computer\HKEY_LOCAL_MACHINE\SOFTWARE\Contoso\Inventory',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(location(), r'HKEY_LOCAL_MACHINE\SOFTWARE\Contoso\Inventory');
+    await tester.tap(find.byKey(const Key('registryUpButton')));
+    await tester.pumpAndSettle();
+    expect(location(), r'HKEY_LOCAL_MACHINE\SOFTWARE\Contoso');
+
+    await tester.tap(find.byKey(const Key('registryValue-AssetTag')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('registryUseValueButton')));
+    await tester.pumpAndSettle();
+    expect(picked?.hive, 'HKLM');
+    expect(picked?.path, r'SOFTWARE\Contoso');
+    expect(picked?.valueName, 'AssetTag');
+    expect(picked?.view, 64);
+    expect(
+      executor.calls.where((call) => call.first == 'query'),
+      everyElement(contains('/reg:64')),
+    );
+  });
+
+  test('parses Wallpaper Overlay monitoring results and intent', () {
+    final result = MonitoringPcResult.fromJson({
+      'pc': 'PC-002',
+      'online': true,
+      'winrm': true,
+      'cts_deployed': true,
+      'audio_configured': true,
+      'display_configured': true,
+      'logout_shortcut': true,
+      'reboot_shortcut': true,
+      'wallpaper_overlay_deployed': false,
+      'wallpaper_overlay_renderer': true,
+      'wallpaper_overlay_config': true,
+      'wallpaper_overlay_background': true,
+      'wallpaper_overlay_startup': false,
+      'wallpaper_overlay_startup_method': '',
+      'audio_device_cmdlets_versions': ['3.3'],
+      'display_config_versions': ['6.0.1'],
+      'deployment_intent': {
+        'recorded_at': '2026-12-01T00:00:00Z',
+        'audio_recall': true,
+        'display_recall': true,
+        'bginfo_install': false,
+        'desktop_shortcuts': true,
+        'wallpaper_overlay_install': true,
+      },
+    });
+
+    expect(result.wallpaperOverlayRenderer, isTrue);
+    expect(result.wallpaperOverlayStartup, isFalse);
+    expect(result.deploymentIntent?.wallpaperOverlayInstall, isTrue);
+    // Requested but not running at login: not healthy.
+    expect(isHealthyMonitoringResult(result), isFalse);
+
+    final older = MonitoringPcResult.fromJson({
+      'pc': 'PC-003',
+      'online': true,
+      'winrm': true,
+      'cts_deployed': true,
+      'audio_configured': true,
+      'display_configured': true,
+      'logout_shortcut': true,
+      'reboot_shortcut': true,
+      'audio_device_cmdlets_versions': ['3.3'],
+      'display_config_versions': ['6.0.1'],
+      'deployment_intent': {
+        'recorded_at': '2025-01-01T00:00:00Z',
+        'bginfo_install': false,
+      },
+    });
+    // Records from before Wallpaper Overlay never requested it.
+    expect(older.deploymentIntent?.wallpaperOverlayInstall, isFalse);
+    expect(isHealthyMonitoringResult(older), isTrue);
   });
 }

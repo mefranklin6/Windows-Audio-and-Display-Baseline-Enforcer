@@ -23,17 +23,25 @@ This system is designed to keep audio and display configuration stable and predi
 
 Windows and users often change audio and display configuration in shared environments. This system restores a known-good baseline at login and logout.
 
-> Optional: This system can also deploy Sysinternals [BGInfo](https://learn.microsoft.com/en-us/sysinternals/downloads/bginfo) to write information over the desktop wallpaper at login. This is useful for showing who is logged in and for displaying asset or service tag information that helps users submit support tickets.
+> Optional: This system can also write information over the desktop wallpaper at login with the built-in [Wallpaper Overlay](#wallpaper-overlay-installer), or with Sysinternals [BGInfo](https://learn.microsoft.com/en-us/sysinternals/downloads/bginfo) (legacy). Is often used to display support contact information, asset tags, serial numbers, and who is currently logged in.
 
 ### App-Based Deployment and Monitoring
 
-Use the included Windows App to deploy and monitor this project with minimal permissions, dependencies, and hassle. No SCCM, Intune, programming languages, or other device management systems are needed.
+Use the included Windows App on your admin workstation to deploy and monitor this project with minimal permissions, dependencies, and hassle. No SCCM, Intune, programming languages, or other device management systems are needed and no agents are installed.
 
-![image of app](/images/app_image.png)
+#### Main View
+
+![image of home screen](/images/app_image.png)
+
+#### Optional Wallpaper Designer
+
+![image of wallpaper designer](/images/wallpaper_designer.png)
 
 ### Modular Architecture
 
 This system is modular, so you can choose which features and installers to deploy. You can either directly run scripts under `\installer_scripts` , or use the recommended Windows Flutter app to install and monitor a selected set of scripts across multiple computers.
+
+See [Script Documentation](/SCRIPT_DOCUMENTATION.md) for details and how to deploy individual scripts without the app.
 
 ### Requirements
 
@@ -50,124 +58,9 @@ If you plan on deploying remotely, make sure your workstation has the proper per
 
 Note: This method will likely trigger a Windows Smart Screen warning, but you can safely proceed to run the program. If you don't trust the .exe or if you want to bypass Smart Screen altogether, you can follow the instructions below to compile your own exe from source.
 
-### Compile the app yourself (optional)
+## Quickstart: Compile the App yourself (optional)
 
-Use this path when you want a local release build from source. It requires Git, the Flutter SDK, Visual Studio with the Desktop development with C++ workload, and a clone of this repository.
-
-```powershell
-git clone https://github.com/mefranklin6/Windows-Audio-and-Display-Baseline-Enforcer.git
-cd .\Windows-Audio-and-Display-Baseline-Enforcer\deployment_orchestrator_app
-flutter pub get
-flutter build windows --release
-```
-
-The compiled bundle is written to `deployment_orchestrator_app\build\windows\x64\runner\Release`. Keep `Windows-Audio-and-Display-Baseline-Enforcer-Orchestrator.exe`, the DLLs, the `data` directory, and the other generated files together. Also keep the bundle inside the repository or place `installer_scripts`, `utility_scripts`, and `BGInfo` beside it; the Flutter executable alone is not a portable build.
-
-Official tagged builds use [the Windows build workflow](.github/workflows/build-windows.yml) and [the Inno Setup definition](installer/windows-setup.iss) to package the complete bundle and PowerShell files into one downloadable installer.
-
-### Develop and test the app
-
-Use this path when changing the Dart UI, orchestration code, PowerShell scripts, or tests. After cloning the repository and installing the build prerequisites, run:
-
-```powershell
-cd .\deployment_orchestrator_app
-flutter pub get
-flutter run -d windows
-```
-
-Before submitting changes, format and validate the project:
-
-```powershell
-dart format lib test
-flutter analyze
-flutter test
-```
-
-Development builds locate `installer_scripts` and `utility_scripts` from the repository automatically. See the [app README](deployment_orchestrator_app/README.md) for additional implementation and runtime details.
-
-## Individual Script Deployment Method
-
-This method is best used for testing or very small deployments. With this method, there is no additional setup or dependencies required. Simply run the PowerShell script you need from the `installer_scripts` folder. When prompted for a target PC, provide a remote hostname or `localhost` to install locally.
-
-It also may be possible to load or modify these scripts for use in Intune or other management programs.
-
-See [Individual Scripts](#individual-scripts) for details about what each script does.
-
-## Individual Scripts
-
-The below can either be deployed by the main deployment script, or can be run individually against either the localhost or a remote PC with WinRM.
-
-### Audio Device Cmdlets Installer
-
-Installs a custom fork of [AudioDeviceCmdlets](https://github.com/mefranklin6/AudioDeviceCmdlets), which is maintained specifically for this system. (Thank you to all of those who made AudioDeviceCmdlets possible!)
-
-It performs the following:
-
-1. Installs the fork of AudioDeviceCmdlets.
-2. Installs a local script to save audio settings (I/O devices, recording/playback volume, and mute states).
-3. Installs a startup script that recalls saved settings at user login. If no settings are saved, no action is taken.
-4. Writes a log to `C:\ProgramData\CTS\AudioDeviceStartup.log`.
-
-#### AudioDeviceCmdlets Usage
-
-If you are installing multiple tools and running `Cleanup.ps1` last, continue to the [Cleanup section](#cleanup-script). If you are only installing AudioDeviceCmdlets, the installer places `SAVE_AUDIO_SETTINGS.bat` on the desktop. Configure audio devices/levels as desired, then run that file to save the configuration.
-
-### DisplayConfig Installer
-
-Installs a fork of [`DisplayConfig`](https://github.com/mefranklin6/DisplayConfig), created by [MartinGC94](https://github.com/MartinGC94). The fork is maintained specifically for this system.
-
-It performs the following:
-
-1. Installs a pinned `DisplayConfig` module version from GitHub release assets.
-2. Copies display save/recall scripts to `C:\ProgramData\CTS`.
-3. Installs a startup launcher at `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\cts_display_startup.bat`.
-4. Prints a prompt to run the display profile save script after installation.
-
-#### DisplayConfig Usage
-
-If you are installing multiple tools and running `Cleanup.ps1` last, continue to the [Cleanup section](#cleanup-script), otherwise follow the below steps:
-
-- After install, run `C:\ProgramData\CTS\run_display_config_save_profile.bat` on the target machine to capture a known-good display profile.
-- On future logins, the startup script recalls that saved display profile.
-
-### BGInfo Installer
-
-This installer deploys Sysinternals [BGInfo](https://learn.microsoft.com/en-us/sysinternals/downloads/bginfo) assets from the repo and configures startup execution.
-
-It performs the following:
-
-1. Copies the discovered BGInfo executable, config, and background image to `C:\ProgramData\CTS`.
-2. Installs startup launcher `cts_bginfo_startup.bat` in the Windows Startup folder.
-3. Replaces the BGInfo config each run to keep the deployed profile current.
-
-#### BGInfo Usage
-
-- Place the required BGInfo assets in a directory under `BGInfo`, then select that directory in the app.
-- That folder must contain exactly one [`BGInfo64.exe`](https://download.sysinternals.com/files/BGInfo.zip), exactly one `.bgi` file, and exactly one supported image file (`.jpg`, `.jpeg`, `.png`, `.bmp`, or `.gif`). You can keep multiple folders for different backgrounds and styles, but only the folder selected in the app is deployed.
-- Include `InstallBGInfo.ps1` in `pwsh_scripts` only on systems where you want BGInfo applied at login.
-
-![bginfo desktop example](/images/bginfo.png)
-
-### Cleanup Script
-
-If more than one script was executed per machine, make sure `Cleanup.ps1` runs after the installers. This script consolidates installer artifacts into a single `SAVE_AV_SETTINGS.bat` file on the Public Desktop to save both audio and display settings, and creates one optimized startup script to recall saved settings in the proper order. This script will also apply your BGInfo settings if specified.
-
-The `SAVE_AV_SETTINGS.bat` file is placed on the Public Desktop, requires admin rights, and self-destructs after running. For edits or reruns, a persistent copy is stored in `C:\ProgramData\CTS`.
-
-#### Cleanup Results
-
-- Consolidates separate startup launchers into one ordered startup batch file.
-- Preserves display recall before audio recall and BGInfo execution.
-- Removes the standalone `SAVE_AUDIO_SETTINGS.bat` desktop file when settings are consolidated into `SAVE_AV_SETTINGS.bat`.
-- Stores persistent recall-first launchers batch files and SAVE_AV_SETTINGS.bat in `C:\ProgramData\CTS`.
-
-### Shortcut Installer Script
-
-Adds `Log Out` and `Reboot` shortcuts to the public desktop, which recall proper AV settings before proceeding. These shortcuts requires all of the above scripts except the BGInfo script to already be installed.
-
-### Uninstall Script
-
-Removes all shortcuts, cmdlets, files, and settings from the target PC.
+See [Developer Quickstart](/DEVELOPER_QUICKSTART.md) for instructions on how to compile the app from source if you wish to do so.
 
 ## Post-Deployment Steps
 
@@ -196,9 +89,13 @@ if %errorlevel% neq 0 (
 ## Notes
 
 - The startup script is fast and lightweight, but Windows may take several seconds after login to execute Startup-folder items. Users may also briefly see a blank command prompt window (which is immediately minimized) before the saved settings are applied.
+
 - It is best practice to hide the power options in the start menu and direct users to the `Reboot` and `Log Out` desktop shortcuts so AV settings are recalled at logout.
-- If using the precompiled .exe, Windows may show a Smart Screen warning. If you don't trust the executable, you can bypass this warning and [compile the program yourself from source](#compile-the-app-yourself-optional).
+
+- If using the precompiled .exe, Windows may show a Smart Screen warning. If you don't trust the executable, you can bypass this warning by [compiling the program yourself from source](/DEVELOPER_QUICKSTART.md), or even use the old Python CLI found in [v2.1.0](https://github.com/mefranklin6/Windows-Audio-and-Display-Baseline-Enforcer/releases/tag/v2.1.0).
+
 - Can't use an app / don't have admin rights on your deployment workstation? You can use the old Python deployment method in [v2.1.0](https://github.com/mefranklin6/Windows-Audio-and-Display-Baseline-Enforcer/releases/tag/v2.1.0) Download the source and follow the readme instructions.
+
 - Deploying to localhost: If you want to deploy the system to the same PC running the app, you'll need to run the app 'As Admin' and select `localhost` as the target.
 
 ### PowerShell execution policy
@@ -215,11 +112,13 @@ must permit the scripts for the app to operate.
 
 The Powershell scripts that are the core of the backend, and the old Python orchestrator files that became the basis for the app, were either developed before AI became useful, or AI was used as a tool with strict human review. These are the files that actually modify the PC's, and they have been thoroughly tested and reviewed. These systems have been in-production without issue.
 
-The new front-end GUI, or 'App' was almost entirely 'vibe coded', but tested, and the parts that touch anything important were reviewed manually. Front-end, aesthetic, and UX elements are developed quickly by prompting AI, and these less important aspects are not as strictly reviewed. AI has also developed integration tests for changes to the GUI.
+The new front-end GUI, (App) was almost entirely 'vibe coded', but tested, and the parts that touch anything important were reviewed manually. Front-end, aesthetic, and UX elements are developed quickly by prompting AI, and these less important aspects are not as strictly reviewed. AI has also developed integration tests for changes to the GUI.
+
+Late 2026 update: Wow, AI has gotten to be very good now. We were having issues with BGInfo working correctly, and AI was able to replace it with a new Wallpaper designer and rendering engine. The rendering engine was reviewed for any obvious issues, but much of it is beyond me.
 
 ## Data and Privacy
 
-This is a privacy-first project. No telemetry data is collected from usage of this system. The app uses internet access only to check for and download an update when requested. Internet access is required on target computers only during install as they install cmdlets from Github trusted sources.
+This is a privacy-first project. No telemetry data is collected from usage of this system. The app uses internet access only to check for and download an update on launch and when requested. Internet access is required on target computers only during install as they install cmdlets from Github sources that are controlled by the author of this project.
 
 ## Security
 
@@ -228,7 +127,21 @@ The open-source projects that are installed as part of Audio and Display recall 
 The system is built around leveraging existing security controls that are already in your environment.
 For example, to deploy the project to remote computers, the app user essentially has to be local admin on the remote PC's and within a network that allows connecting to those remote PC's.
 
+The app and system do not grant the user or system any additional rights or capabilities that they did not already have.
+
+The optional Wallpaper Designer installs a rendering script that can gather information about PC's its' deployed to, including the currently logged-in user, environmental variables, and registry values. This information is gathered only when an admin has used the designer to display these values on the wallpaper. This is the same workflow as Microsoft's own SysInternals BGInfo, which has been used for decades. Displaying the currently logged-in user is actually a requirement set by Chico's Information Security department to ensure users will log out anyone who forgot to do so.
+
 ## Release Changelog
+
+### v3.5.0
+
+3 December 2026
+
+- Add Wallpaper Designer, a built-in alternative to BGInfo with a visual designer, outlined text, and fast per-user logins
+- Deploying Wallpaper Overlay replaces an existing BGInfo deployment. BGInfo is still available.
+- Monitoring reports Wallpaper Overlay status, with a "Missing Wallpaper Overlay Deployment" filter
+- Cleanup the readme and add additional details
+- Will properly use semantic versioning going forward. Oops!
 
 ### v3.4.3
 

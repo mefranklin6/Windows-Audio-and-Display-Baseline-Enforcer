@@ -1,0 +1,3 @@
+tags:
+  # Starts real Windows PowerShell; see test/integration.
+  powershell:

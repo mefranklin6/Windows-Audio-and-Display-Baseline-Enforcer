@@ -46,6 +46,8 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "wade_orchestrator.exe"; F
 Source: "{#RepoRoot}\installer_scripts\*"; DestDir: "{#AppDataDir}\installer_scripts"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RepoRoot}\utility_scripts\*"; DestDir: "{#AppDataDir}\utility_scripts"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RepoRoot}\targets.txt.example"; DestDir: "{#AppDataDir}"; Flags: ignoreversion
+; A neutral starter profile for the Wallpaper designer. Never overwrite a copy the admin has edited.
+Source: "{#RepoRoot}\examples\wallpaper_overlay\*"; DestDir: "{#AppDataDir}\WallpaperOverlay\example"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
 Source: "{#LegacyAppDataDir}\settings.json"; DestDir: "{#AppDataDir}"; Flags: external skipifsourcedoesntexist onlyifdoesntexist
 Source: "{#LegacyInstallDir}\targets.txt"; DestDir: "{#AppDataDir}"; Flags: external skipifsourcedoesntexist onlyifdoesntexist
 Source: "{#LegacyInstallDir}\BGInfo\*"; DestDir: "{#AppDataDir}\BGInfo"; Flags: external skipifsourcedoesntexist onlyifdoesntexist recursesubdirs createallsubdirs
@@ -60,6 +62,7 @@ Type: filesandordirs; Name: "{#AppDataDir}\utility_scripts"
 
 [Dirs]
 Name: "{#AppDataDir}\BGInfo"
+Name: "{#AppDataDir}\WallpaperOverlay"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{#AppDataDir}"

@@ -4,7 +4,7 @@
 
 Download `Windows-Audio-and-Display-Baseline-Enforcer-Orchestrator-<version>-Setup.exe` from the [latest GitHub Release](https://github.com/mefranklin6/Windows-Audio-and-Display-Baseline-Enforcer/releases/latest), then run it. The installer includes the compiled application, Flutter runtime, and PowerShell/support files. A repository checkout, Python, and Flutter are not required.
 
-The installer places the application and required Flutter runtime files in `Program Files\Windows Audio and Display Baseline Enforcer Orchestrator`. Scripts, targets, BGInfo assets, logs, and settings are stored in `%APPDATA%\Windows Audio and Display Baseline Enforcer Orchestrator`. It creates a Start menu entry and can create a desktop shortcut. Use the update button in the application toolbar to compare the installed version with the latest GitHub Release and open the newer installer.
+The installer places the application and required Flutter runtime files in `Program Files\Windows Audio and Display Baseline Enforcer Orchestrator`. Scripts, targets, BGInfo assets, Wallpaper Overlay profiles, logs, and settings are stored in `%APPDATA%\Windows Audio and Display Baseline Enforcer Orchestrator`. It creates a Start menu entry and can create a desktop shortcut. Use the update button in the application toolbar to compare the installed version with the latest GitHub Release and open the newer installer.
 
 ## Run from source
 
@@ -28,7 +28,7 @@ flutter pub get
 flutter build windows --release
 ```
 
-The raw Windows bundle is created at `build\windows\x64\runner\Release`. Keep every generated file in that directory together; `Windows-Audio-and-Display-Baseline-Enforcer-Orchestrator.exe` alone is not portable. To run that bundle, keep it within the repository or place `installer_scripts`, `utility_scripts`, and `BGInfo` beside it.
+The raw Windows bundle is created at `build\windows\x64\runner\Release`. Keep every generated file in that directory together; `Windows-Audio-and-Display-Baseline-Enforcer-Orchestrator.exe` alone is not portable. To run that bundle, keep it within the repository or place `installer_scripts`, `utility_scripts`, `BGInfo`, and `WallpaperOverlay` beside it.
 
 To make the same single-file installer used by CI, install [Inno Setup](https://jrsoftware.org/isinfo.php) and run this from `deployment_orchestrator_app` after building:
 
@@ -79,3 +79,5 @@ must be permitted by an administrator.
 Target files must be UTF-8 text with one hostname per line. Blank lines and lines beginning with `#` are allowed. Settings are stored in `%APPDATA%\Windows Audio and Display Baseline Enforcer Orchestrator\settings.json`; timestamped deployment and monitoring logs are written to `logs` under the application-files directory.
 
 For BGInfo deployments, select any accessible folder containing exactly one [`BGInfo64.exe`](https://download.sysinternals.com/files/BGInfo.zip), one `.bgi` configuration file, and one supported background image (`.jpg`, `.jpeg`, `.png`, `.bmp`, or `.gif`).
+
+For Wallpaper Overlay deployments (the built-in BGInfo replacement), create a profile with the Wallpaper designer button next to **Wallpaper overlay folder** in Settings, then select that folder. A profile folder contains `wallpaper_overlay.json` and its background image, if the layout uses one. Only one of BGInfo and Wallpaper Overlay can be enabled.

@@ -431,4 +431,96 @@ void main() {
     );
     expect(executor.calls, hasLength(1));
   });
+
+  test(
+    'runs the wallpaper overlay installer with its folder before Cleanup',
+    () async {
+      final executor = FakeCommandExecutor(
+        (_, _) async => const CommandResult(exitCode: 0, stdout: 'INFO: ok'),
+      );
+      final history = Directory(
+        '${projectRoot.path}${Platform.pathSeparator}history',
+      );
+      final orchestrator = NativeOrchestrator(
+        projectRoot: projectRoot.path,
+        historyRoot: history.path,
+        maxWorkers: 1,
+        executor: executor,
+      );
+
+      final report = await orchestrator.deploy(
+        ['localhost'],
+        const DeploymentOptions(
+          audioRecall: false,
+          displayRecall: false,
+          bgInfoInstall: false,
+          desktopShortcuts: false,
+          bgInfoFolder: r'C:\BGInfo\Old',
+          wallpaperOverlayInstall: true,
+          wallpaperOverlayFolder: r'C:\Profiles\Fall',
+        ),
+      );
+
+      final pc =
+          (report['pcs'] as List<dynamic>).single as Map<String, dynamic>;
+      expect(
+        (pc['scripts'] as List<dynamic>).map(
+          (item) => (item as Map<String, dynamic>)['name'],
+        ),
+        [
+          r'installer_scripts\InstallWallpaperOverlay.ps1',
+          r'installer_scripts\Cleanup.ps1',
+        ],
+      );
+      final overlayCall = executor.calls.singleWhere(
+        (call) =>
+            call.any((arg) => arg.endsWith('InstallWallpaperOverlay.ps1')),
+      );
+      expect(overlayCall.sublist(overlayCall.length - 3), [
+        'localhost',
+        'false',
+        r'C:\Profiles\Fall',
+      ]);
+      expect(overlayCall, isNot(contains(r'C:\BGInfo\Old')));
+      final cleanupCall = executor.calls.singleWhere(
+        (call) => call.any((arg) => arg.endsWith('Cleanup.ps1')),
+      );
+      expect(cleanupCall.last, 'false');
+
+      final record = File(
+        '${history.path}${Platform.pathSeparator}deployment_records'
+        '${Platform.pathSeparator}localhost.json',
+      );
+      final intent =
+          jsonDecode(await record.readAsString()) as Map<String, dynamic>;
+      expect(intent['wallpaper_overlay_install'], isTrue);
+      expect(intent['bginfo_install'], isFalse);
+    },
+  );
+
+  test('rejects Wallpaper Overlay without a folder', () async {
+    final orchestrator = NativeOrchestrator(
+      projectRoot: projectRoot.path,
+      maxWorkers: 1,
+      executor: FakeCommandExecutor(
+        (_, _) async => const CommandResult(exitCode: 0),
+      ),
+    );
+
+    expect(
+      () => orchestrator.deploy(
+        ['PC-001'],
+        const DeploymentOptions(
+          audioRecall: true,
+          displayRecall: true,
+          bgInfoInstall: false,
+          desktopShortcuts: true,
+          bgInfoFolder: '',
+          wallpaperOverlayInstall: true,
+          wallpaperOverlayFolder: '  ',
+        ),
+      ),
+      throwsArgumentError,
+    );
+  });
 }

@@ -120,7 +120,8 @@ try {
     }
 
     $shutdownRecallBatContent = @(
-        $startupBatCopyContent | Where-Object { $_ -notmatch '(?i)bginfo|\.bgi\b' }
+        # The wallpaper only needs to be drawn at login, not before logout or reboot.
+        $startupBatCopyContent | Where-Object { $_ -notmatch '(?i)bginfo|\.bgi\b|apply_wallpaper_overlay\.ps1' }
     )
 
     if ($shutdownRecallBatContent.Count -eq 0) {

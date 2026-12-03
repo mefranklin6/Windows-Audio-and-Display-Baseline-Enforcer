@@ -97,6 +97,7 @@ try {
 			'cts_display_startup.bat',
 			'cts_audio_startup.bat',
 			'cts_bginfo_startup.bat',
+			'cts_wallpaper_startup.bat',
 			'dc.bat',
 			'run_bgi.bat'
 		)
