@@ -951,6 +951,9 @@ void main() {
 
     await tester.pumpWidget(testApp());
     await tester.pump();
+    // Font metrics differ between machines, so the button may sit below the fold.
+    await tester.ensureVisible(find.byKey(const Key('uninstallButton')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('uninstallButton')));
     await tester.pumpAndSettle();
 

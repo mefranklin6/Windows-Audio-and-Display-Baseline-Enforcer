@@ -63,8 +63,16 @@ class FakePreviewServer implements BackgroundProcess {
         return;
       }
       if (request.existsSync()) {
-        final text = request.readAsStringSync();
-        request.deleteSync();
+        final String text;
+        try {
+          text = request.readAsStringSync();
+          request.deleteSync();
+        } on FileSystemException {
+          // Still being renamed into place, or briefly opened by antivirus
+          // (as on CI runners). The real server retries the same way.
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+          continue;
+        }
         requests.add(text);
         final body = jsonDecode(text) as Map<String, dynamic>;
         File(body['output'] as String).writeAsBytesSync([1, 2, 3]);

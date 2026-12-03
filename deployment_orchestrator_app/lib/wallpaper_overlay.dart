@@ -1086,7 +1086,17 @@ class WallpaperPreviewServerClient {
     final watch = Stopwatch()..start();
     while (true) {
       if (await response.exists()) {
-        final text = await response.readAsString();
+        final String text;
+        try {
+          text = await response.readAsString();
+        } on FileSystemException {
+          // Antivirus can briefly hold a new file open; read it again shortly.
+          if (watch.elapsed > timeout) {
+            throw TimeoutException('The preview took too long.', timeout);
+          }
+          await Future<void>.delayed(pollInterval);
+          continue;
+        }
         try {
           await response.delete();
         } on FileSystemException {
