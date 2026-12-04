@@ -97,9 +97,12 @@ class ConfigurationBackupRepository {
 
   Future<bool> hasBackup(String root, String pc) async {
     final latest = latestFolder(root, pc);
-    return configurationFileNames.any(
-      (name) => File(_join(latest.path, name)).existsSync(),
-    );
+    // Async checks: the backup folder may be a network share, and blocking
+    // the UI thread once per PC made large backups sluggish.
+    for (final name in configurationFileNames) {
+      if (await File(_join(latest.path, name)).exists()) return true;
+    }
+    return false;
   }
 
   Future<List<BackupVersion>> versions(String root, String pc) async {

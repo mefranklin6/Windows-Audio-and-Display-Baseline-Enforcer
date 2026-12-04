@@ -3,7 +3,7 @@ import 'dart:io';
 
 enum LogOperation {
   deployment('Deployment'),
-  monitoring('Monitoring'),
+  monitoring('Scan'),
   uninstall('Uninstall');
 
   const LogOperation(this.label);

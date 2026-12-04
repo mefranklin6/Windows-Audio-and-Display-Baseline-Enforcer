@@ -88,6 +88,32 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # The app's updater shows the release body, so use the matching
+      # "### vX.Y.Z" section of the README's Release Changelog.
+      - name: Extract release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $section = New-Object System.Collections.Generic.List[string]
+          $inSection = $false
+          foreach ($line in Get-Content -LiteralPath '..\README.md' -Encoding utf8) {
+            if ($line -match '^##\s' -or $line -match '^###\s') {
+              if ($inSection) { break }
+              $inSection = $line -match "^###\s+v?$([regex]::Escape($version))\s*$"
+              continue
+            }
+            if ($inSection) { $section.Add($line) }
+          }
+          $body = ($section -join "`n").Trim()
+          if ($body) {
+            Set-Content -LiteralPath $notesFile -Value $body -Encoding utf8
+            "file=$notesFile" >> $env:GITHUB_OUTPUT
+          } else {
+            "::warning::README.md has no '### v$version' section under Release Changelog; using GitHub's generated notes."
+          }
+
       - name: Publish GitHub Release
         shell: pwsh
         env:
@@ -96,9 +122,15 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $setup = '${{ steps.package.outputs.setup }}'
           $checksum = '${{ steps.package.outputs.checksum }}'
+          $notesFile = '${{ steps.notes.outputs.file }}'
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $setup $checksum --clobber
+            if ($LASTEXITCODE -eq 0 -and $notesFile) {
+              gh release edit $tag --notes-file $notesFile
+            }
+          } elseif ($notesFile) {
+            gh release create $tag $setup $checksum --verify-tag --notes-file $notesFile --title $tag
           } else {
             gh release create $tag $setup $checksum --verify-tag --generate-notes --title $tag
           }

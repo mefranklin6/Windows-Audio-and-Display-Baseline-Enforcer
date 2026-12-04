@@ -25,9 +25,9 @@ Windows and users often change audio and display configuration in shared environ
 
 > Optional: This system can also write information over the desktop wallpaper at login with the built-in [Wallpaper Overlay](#wallpaper-overlay-installer), or with Sysinternals [BGInfo](https://learn.microsoft.com/en-us/sysinternals/downloads/bginfo) (legacy). Is often used to display support contact information, asset tags, serial numbers, and who is currently logged in.
 
-### App-Based Deployment and Monitoring
+### App-Based Deployment and Scanning
 
-Use the included Windows App on your admin workstation to deploy and monitor this project with minimal permissions, dependencies, and hassle. No SCCM, Intune, programming languages, or other device management systems are needed and no agents are installed.
+Use the included Windows App on your admin workstation to deploy and scan this project with minimal permissions, dependencies, and hassle. No SCCM, Intune, programming languages, or other device management systems are needed and no agents are installed.
 
 #### Main View
 
@@ -39,7 +39,7 @@ Use the included Windows App on your admin workstation to deploy and monitor thi
 
 ### Modular Architecture
 
-This system is modular, so you can choose which features and installers to deploy. You can either directly run scripts under `\installer_scripts` , or use the recommended Windows Flutter app to install and monitor a selected set of scripts across multiple computers.
+This system is modular, so you can choose which features and installers to deploy. You can either directly run scripts under `\installer_scripts` , or use the recommended Windows Flutter app to install and scan a selected set of scripts across multiple computers.
 
 See [Script Documentation](/SCRIPT_DOCUMENTATION.md) for details and how to deploy individual scripts without the app.
 
@@ -103,7 +103,7 @@ if %errorlevel% neq 0 (
 The app runs its bundled, unsigned PowerShell scripts with a process-only
 `Bypass`. This applies only to the child PowerShell process and does not change
 the workstation's persistent execution policy. The app checks the effective
-policy before deployment, monitoring, or uninstall operations and stops with an
+policy before deployment, scan, or uninstall operations and stops with an
 actionable error if organizational Group Policy enforces `AllSigned` or
 `Restricted`. Those policies cannot be overridden by the app; an administrator
 must permit the scripts for the app to operate.
@@ -132,6 +132,21 @@ The app and system do not grant the user or system any additional rights or capa
 The optional Wallpaper Designer installs a rendering script that can gather information about PC's its' deployed to, including the currently logged-in user, environmental variables, and registry values. This information is gathered only when an admin has used the designer to display these values on the wallpaper. This is the same workflow as Microsoft's own SysInternals BGInfo, which has been used for decades. Displaying the currently logged-in user is actually a requirement set by Chico's Information Security department to ensure users will log out anyone who forgot to do so.
 
 ## Release Changelog
+
+### v3.7.0
+
+4 December 2026
+
+- Bugfix: Installer scripts ignored the orchestrator's `false` standalone flag and re-pinged each PC, so a busy network caused false "not reachable" failures during mass deployments
+- The updater shows the release notes for the new version
+- "Monitor" is renamed to "Scan" throughout the app, since it's a one-time, read-only check of each PC
+- Deployment progress and scan results can be collapsed to a one-line summary
+- New scan filters: "AudioDeviceCmdlets Not Pinned Version" and "DisplayConfig Not Pinned Version". A PC matches when it has more than one version installed or the wrong one.
+- The PC details window flags module versions that don't match the pinned version
+- "Rescan selected" rescans the PCs in the current filter and updates them in place. After "Redeploy selected", a prompt offers to rescan those PCs.
+- Large deployments and scans no longer slow the app down. The detailed log stays fast with tens of thousands of lines and no longer shows every line twice.
+- Commands that hang are stopped after a time limit, and Stop ends the PowerShell processes it started
+- Maximum concurrent targets is limited to 64
 
 ### v3.6.1
 

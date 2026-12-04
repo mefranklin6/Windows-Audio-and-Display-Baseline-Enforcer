@@ -20,6 +20,8 @@ class UpdateCheckResult {
     required this.downloadUrl,
     this.checksumUrl,
     this.installerFileName,
+    this.releaseName,
+    this.releaseNotes = '',
   });
 
   final String currentVersion;
@@ -28,6 +30,12 @@ class UpdateCheckResult {
   final String? downloadUrl;
   final String? checksumUrl;
   final String? installerFileName;
+
+  /// The release title, when it differs from the tag.
+  final String? releaseName;
+
+  /// The release body (Markdown) from GitHub, or empty.
+  final String releaseNotes;
 
   bool get updateAvailable =>
       compareVersions(latestVersion, currentVersion) > 0;
@@ -115,6 +123,7 @@ UpdateCheckResult parseRelease(Object? decoded) {
     }
     checksumUrl = assetUrls['${installerFileName.toLowerCase()}.sha256'];
   }
+  final name = (decoded['name'] as String? ?? '').trim();
   return UpdateCheckResult(
     currentVersion: applicationVersion,
     latestVersion: latestVersion,
@@ -122,7 +131,76 @@ UpdateCheckResult parseRelease(Object? decoded) {
     downloadUrl: downloadUrl,
     checksumUrl: checksumUrl,
     installerFileName: installerFileName,
+    releaseName: name.isEmpty || name == latestVersion ? null : name,
+    releaseNotes: (decoded['body'] as String? ?? '').trim(),
   );
+}
+
+enum ReleaseNoteKind { heading, bullet, text }
+
+class ReleaseNoteLine {
+  const ReleaseNoteLine(this.kind, this.text, {this.level = 0});
+
+  final ReleaseNoteKind kind;
+  final String text;
+
+  /// Nesting depth for bullets, from 0.
+  final int level;
+
+  @override
+  bool operator ==(Object other) =>
+      other is ReleaseNoteLine &&
+      other.kind == kind &&
+      other.text == text &&
+      other.level == level;
+
+  @override
+  int get hashCode => Object.hash(kind, text, level);
+
+  @override
+  String toString() => 'ReleaseNoteLine($kind, $text, level: $level)';
+}
+
+final RegExp _markdownHeading = RegExp(r'^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$');
+final RegExp _markdownBullet = RegExp(r'^(\s*)[-*+]\s+(.*)$');
+final RegExp _markdownLink = RegExp(r'\[([^\]]+)\]\([^)]*\)');
+final RegExp _markdownEmphasis = RegExp(r'(\*\*|`)');
+
+/// Turns a release body into plain lines for display, without a Markdown
+/// dependency: headings and bullets are kept as structure; links, bold and
+/// code marks are reduced to their text. Blank lines are dropped.
+List<ReleaseNoteLine> formatReleaseNotes(String markdown) {
+  String clean(String text) => text
+      .replaceAllMapped(_markdownLink, (match) => match.group(1)!)
+      .replaceAll(_markdownEmphasis, '')
+      .trim();
+
+  final lines = <ReleaseNoteLine>[];
+  for (final raw in const LineSplitter().convert(markdown)) {
+    if (raw.trim().isEmpty) continue;
+    final heading = _markdownHeading.firstMatch(raw);
+    if (heading != null) {
+      final text = clean(heading.group(1)!);
+      if (text.isNotEmpty) {
+        lines.add(ReleaseNoteLine(ReleaseNoteKind.heading, text));
+      }
+      continue;
+    }
+    final bullet = _markdownBullet.firstMatch(raw);
+    if (bullet != null) {
+      final indent = bullet.group(1)!.replaceAll('\t', '  ').length;
+      lines.add(
+        ReleaseNoteLine(
+          ReleaseNoteKind.bullet,
+          clean(bullet.group(2)!),
+          level: indent ~/ 2,
+        ),
+      );
+      continue;
+    }
+    lines.add(ReleaseNoteLine(ReleaseNoteKind.text, clean(raw)));
+  }
+  return lines;
 }
 
 Future<PreparedUpdate> downloadUpdate(

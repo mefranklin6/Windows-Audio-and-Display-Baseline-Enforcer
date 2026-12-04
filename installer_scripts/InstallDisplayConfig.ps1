@@ -2,7 +2,7 @@ Param(
     [Parameter(Mandatory = $true)]
     [string]$PC,
     [Parameter(Mandatory = $false)]
-    [string]$standalone = "true"
+    $standalone = "true"
 )
 
 # Workaround for passing in booleans from Python
@@ -31,14 +31,12 @@ try {
         }
     }
 
-    # Create C:\ProgramData\CTS folder if it doesn't exist, if standalone
-    if ($standalone) {
-        Invoke-LocalOrRemote -ComputerName $PC -IsLocal $isLocal -ScriptBlock {
-            if (!(Test-Path -Path 'C:\ProgramData\CTS')) {
-                New-Item -ItemType Directory -Path 'C:\ProgramData\CTS' -Force | Out-Null
-            }
-        } | Out-Null
-    }
+    # Create C:\ProgramData\CTS folder if it doesn't exist (the orchestrator does not create it)
+    Invoke-LocalOrRemote -ComputerName $PC -IsLocal $isLocal -ScriptBlock {
+        if (!(Test-Path -Path 'C:\ProgramData\CTS')) {
+            New-Item -ItemType Directory -Path 'C:\ProgramData\CTS' -Force | Out-Null
+        }
+    } | Out-Null
 
     $Version = ConvertTo-NormalizedVersion -Version $Version
     $DisplayConfigModuleName = 'DisplayConfig'

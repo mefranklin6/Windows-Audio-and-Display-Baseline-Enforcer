@@ -2,7 +2,7 @@ Param(
     [Parameter(Mandatory = $true)]
     [string]$PC,
     [Parameter(Mandatory = $false)]
-    [string]$standalone = "true"
+    $standalone = "true"
 )
 
 # Workaround for passing in booleans from Python

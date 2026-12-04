@@ -24,6 +24,7 @@ class RecordingExecutor implements CommandExecutor {
     String executable,
     List<String> arguments, {
     required String workingDirectory,
+    Duration? timeout,
   }) async {
     calls.add([executable, ...arguments]);
     return handler(arguments);
