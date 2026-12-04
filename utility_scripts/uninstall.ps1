@@ -3,7 +3,7 @@ Param(
 	[Parameter(Mandatory = $true)]
 	[string]$PC,
 	[Parameter(Mandatory = $false)]
-	[string]$standalone = "true"
+	$standalone = "true"
 )
 
 
