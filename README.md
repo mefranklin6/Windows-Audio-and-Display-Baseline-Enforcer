@@ -133,6 +133,13 @@ The optional Wallpaper Designer installs a rendering script that can gather info
 
 ## Release Changelog
 
+### v3.7.1
+
+4 December 2026
+
+- New feature: Color eyedropper in Wallpaper Designer
+- Minor UI and readability improvements
+
 ### v3.7.0
 
 4 December 2026
