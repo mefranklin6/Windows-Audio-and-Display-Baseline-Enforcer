@@ -1689,6 +1689,84 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('wallpaper designer eyedropper reads a color from the preview', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final executor = FakeRendererExecutor();
+    final work = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('designer-test-'),
+    );
+    addTearDown(() => _deleteWorkFolder(tester, work!));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WallpaperDesignerPage(
+          projectRoot: r'C:\Project',
+          defaultParent: work!.path,
+          directoryPicker: (_) async => null,
+          imagePicker: (_) async => null,
+          rendererFactory: (root) => WallpaperOverlayRenderer(
+            projectRoot: root,
+            executor: executor,
+            workDirectory: work,
+          ),
+        ),
+      ),
+    );
+    String previewStatus() => tester
+        .widget<Text>(find.byKey(const Key('designerPreviewStatus')))
+        .data!;
+    for (var i = 0; i < 100; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 700));
+      if (previewStatus() == 'Preview updated.') break;
+    }
+    expect(previewStatus(), 'Preview updated.');
+
+    expect(find.byKey(const Key('designerEyedropperLayer')), findsNothing);
+    await tester.tap(find.byKey(const Key('designerEyedropperToggle')));
+    await tester.pump();
+    expect(find.byKey(const Key('designerEyedropperLayer')), findsOneWidget);
+
+    // Esc cancels without picking.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byKey(const Key('designerEyedropperLayer')), findsNothing);
+
+    await tester.tap(find.byKey(const Key('designerEyedropperToggle')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('designerEyedropperLayer')));
+    // Decoding the image runs on the engine, outside the fake clock.
+    for (var i = 0; i < 50; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      if (find.byKey(const Key('designerPickedColor')).evaluate().isNotEmpty) {
+        break;
+      }
+    }
+
+    // The test preview is one transparent pixel, which reads as black.
+    expect(find.byKey(const Key('designerPickedColor')), findsOneWidget);
+    expect(
+      tester
+          .widget<SelectableText>(
+            find.byKey(const Key('designerPickedColorText')),
+          )
+          .data,
+      '#000000   ·   RGB 0, 0, 0',
+    );
+    expect(find.byKey(const Key('designerEyedropperLayer')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('wallpaper designer moves and resizes blocks in the preview', (
     tester,
   ) async {

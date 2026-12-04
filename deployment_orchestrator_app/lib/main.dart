@@ -4674,7 +4674,12 @@ class _DeploymentPageState extends State<DeploymentPage> {
                       for (final filter in MonitoringFilter.values)
                         DropdownMenuItem(
                           value: filter,
-                          child: Text(_monitoringFilterLabelWithCount(filter)),
+                          child: Text(
+                            _monitoringFilterLabelWithCount(filter),
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                     ],
                     onChanged: _controlsLocked
@@ -4685,7 +4690,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                             }
                           },
                   );
-                  final actions = Wrap(
+                  final reportActions = Wrap(
                     spacing: 8,
                     runSpacing: 8,
                     children: [
@@ -4709,6 +4714,13 @@ class _DeploymentPageState extends State<DeploymentPage> {
                         icon: const Icon(Icons.download_outlined, size: 18),
                         label: const Text('Export'),
                       ),
+                    ],
+                  );
+                  final pcActions = Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
                       FilledButton.tonalIcon(
                         key: const Key('restoreMissingConfigsButton'),
                         onPressed: _controlsLocked || !view.anyRestorable
@@ -4747,22 +4759,38 @@ class _DeploymentPageState extends State<DeploymentPage> {
                     ],
                   );
                   final textScale = MediaQuery.textScalerOf(context).scale(1);
-                  if (constraints.maxWidth < 760 * textScale.clamp(1, 1.5)) {
+                  final pcActionsRow = Align(
+                    alignment: Alignment.centerRight,
+                    child: pcActions,
+                  );
+                  if (constraints.maxWidth < 560 * textScale.clamp(1, 1.5)) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         dropdown,
                         const SizedBox(height: 10),
-                        Align(alignment: Alignment.centerRight, child: actions),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: reportActions,
+                        ),
+                        const SizedBox(height: 10),
+                        pcActionsRow,
                       ],
                     );
                   }
-                  return Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(child: dropdown),
-                      const SizedBox(width: 12),
-                      actions,
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Expanded(child: dropdown),
+                          const SizedBox(width: 12),
+                          reportActions,
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      pcActionsRow,
                     ],
                   );
                 },

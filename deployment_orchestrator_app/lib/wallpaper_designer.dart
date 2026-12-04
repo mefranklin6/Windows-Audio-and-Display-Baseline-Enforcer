@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
@@ -162,6 +163,15 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
   double? _guideY;
   bool _wideLayout = false;
   bool _showOutlines = true;
+
+  // Eyedropper: click the preview to read a pixel's color. The preview is
+  // decoded once per render, when the eyedropper is first used on it.
+  bool _eyedropper = false;
+  Uint8List? _pixelsSource;
+  Future<_PreviewPixels?>? _pixels;
+  Offset? _eyedropperHover;
+  Color? _eyedropperHoverColor;
+  Color? _pickedColor;
   final Map<OverlayTextBlock, FocusNode> _blockFocusNodes = Map.identity();
   final ScrollController _editorScroll = ScrollController();
 
@@ -1266,6 +1276,9 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
             control: true,
             shift: true,
           ): _redo,
+          if (_eyedropper)
+            const SingleActivator(LogicalKeyboardKey.escape): () =>
+                _setEyedropper(false),
         },
         child: Focus(
           autofocus: true,
@@ -2646,6 +2659,12 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
           }
         }
 
+        if (_eyedropper) {
+          children.addAll(
+            _buildEyedropperLayer(context, Size(displayWidth, displayHeight)),
+          );
+        }
+
         return Stack(clipBehavior: Clip.none, children: children);
       },
     );
@@ -3004,6 +3023,175 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
     );
   }
 
+  void _setEyedropper(bool on) {
+    if (on == _eyedropper) return;
+    setState(() {
+      _eyedropper = on;
+      _eyedropperHover = null;
+      _eyedropperHoverColor = null;
+      if (on) {
+        _selectedBlock = null;
+        _hoveredBlock = null;
+      }
+    });
+    if (on) unawaited(_previewPixels());
+  }
+
+  /// The current preview's pixels, decoded once per render.
+  Future<_PreviewPixels?> _previewPixels() {
+    final bytes = _previewBytes;
+    if (bytes == null) return Future.value();
+    if (!identical(bytes, _pixelsSource) || _pixels == null) {
+      _pixelsSource = bytes;
+      _pixels = _PreviewPixels.decode(bytes);
+    }
+    return _pixels!;
+  }
+
+  /// The color under [position] on a canvas of [canvasSize], or null if the
+  /// preview cannot be decoded.
+  Future<Color?> _sampleAt(Offset position, Size canvasSize) async {
+    if (canvasSize.width <= 0 || canvasSize.height <= 0) return null;
+    final pixels = await _previewPixels();
+    if (pixels == null) return null;
+    return pixels.colorAt(
+      position.dx / canvasSize.width,
+      position.dy / canvasSize.height,
+    );
+  }
+
+  Future<void> _hoverEyedropper(Offset position, Size canvasSize) async {
+    setState(() => _eyedropperHover = position);
+    final color = await _sampleAt(position, canvasSize);
+    if (!mounted || !_eyedropper || _eyedropperHover != position) return;
+    setState(() => _eyedropperHoverColor = color);
+  }
+
+  Future<void> _pickEyedropper(Offset position, Size canvasSize) async {
+    final color = await _sampleAt(position, canvasSize);
+    if (!mounted || color == null) return;
+    setState(() {
+      _pickedColor = color;
+      _eyedropper = false;
+      _eyedropperHover = null;
+      _eyedropperHoverColor = null;
+    });
+  }
+
+  /// A layer over the whole preview that takes clicks while the eyedropper
+  /// is on, plus a swatch that follows the pointer.
+  List<Widget> _buildEyedropperLayer(BuildContext context, Size canvasSize) {
+    final theme = Theme.of(context);
+    final hover = _eyedropperHover;
+    final hoverColor = _eyedropperHoverColor;
+    return [
+      Positioned.fill(
+        child: Semantics(
+          label: 'Eyedropper. Click a point in the preview to read its color.',
+          child: MouseRegion(
+            cursor: SystemMouseCursors.precise,
+            onHover: (event) =>
+                unawaited(_hoverEyedropper(event.localPosition, canvasSize)),
+            onExit: (_) => setState(() {
+              _eyedropperHover = null;
+              _eyedropperHoverColor = null;
+            }),
+            child: GestureDetector(
+              key: const Key('designerEyedropperLayer'),
+              behavior: HitTestBehavior.opaque,
+              onTapUp: (details) =>
+                  unawaited(_pickEyedropper(details.localPosition, canvasSize)),
+            ),
+          ),
+        ),
+      ),
+      if (hover != null && hoverColor != null)
+        Positioned(
+          // Below and to the right of the pointer, flipped near the edges.
+          left: hover.dx + 140 > canvasSize.width
+              ? hover.dx - 136
+              : hover.dx + 16,
+          top: hover.dy + 48 > canvasSize.height
+              ? hover.dy - 44
+              : hover.dy + 16,
+          child: IgnorePointer(
+            child: ExcludeSemantics(
+              child: Material(
+                elevation: 4,
+                borderRadius: BorderRadius.circular(6),
+                color: theme.colorScheme.surface,
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _ColorSwatchBox(color: hoverColor, size: 20),
+                      const SizedBox(width: 6),
+                      Text(
+                        _hexOf(hoverColor),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontFamily: 'Consolas',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+    ];
+  }
+
+  /// The last color picked with the eyedropper: a swatch, its hex and RGB
+  /// values, and a copy button.
+  Widget _buildPickedColor(BuildContext context, Color color) {
+    final theme = Theme.of(context);
+    final hex = _hexOf(color);
+    final r = (color.r * 255).round();
+    final g = (color.g * 255).round();
+    final b = (color.b * 255).round();
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      label: 'Picked color $hex, red $r, green $g, blue $b',
+      child: Row(
+        key: const Key('designerPickedColor'),
+        children: [
+          ExcludeSemantics(child: _ColorSwatchBox(color: color, size: 28)),
+          const SizedBox(width: 12),
+          Expanded(
+            child: ExcludeSemantics(
+              child: SelectableText(
+                '$hex   ·   RGB $r, $g, $b',
+                key: const Key('designerPickedColorText'),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontFamily: 'Consolas',
+                ),
+              ),
+            ),
+          ),
+          TextButton.icon(
+            key: const Key('designerCopyPickedColor'),
+            onPressed: () {
+              unawaited(Clipboard.setData(ClipboardData(text: hex)));
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                SnackBar(content: Text('Copied $hex to the clipboard.')),
+              );
+            },
+            icon: const Icon(Icons.content_copy_rounded, size: 18),
+            label: const Text('Copy hex'),
+          ),
+          IconButton(
+            tooltip: 'Dismiss picked color',
+            onPressed: () => setState(() => _pickedColor = null),
+            icon: const Icon(Icons.close),
+          ),
+        ],
+      ),
+    );
+  }
+
   static void _swap<T>(List<T> list, int a, int b) {
     final item = list[a];
     list[a] = list[b];
@@ -3100,6 +3288,11 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
           child: _buildToolbar(context),
         ),
+        if (_pickedColor case final picked?)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: _buildPickedColor(context, picked),
+          ),
         if (fill) Expanded(child: pasteboard) else pasteboard,
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
@@ -3224,6 +3417,18 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
           selectedIcon: const Icon(Icons.highlight_alt),
         ),
         IconButton(
+          key: const Key('designerEyedropperToggle'),
+          tooltip: _eyedropper
+              ? 'Cancel the eyedropper (Esc)'
+              : 'Eyedropper: click the preview to read a color',
+          isSelected: _eyedropper,
+          onPressed: _previewBytes == null
+              ? null
+              : () => _setEyedropper(!_eyedropper),
+          icon: const Icon(Icons.colorize_outlined),
+          selectedIcon: const Icon(Icons.colorize),
+        ),
+        IconButton(
           tooltip: 'Redraw the preview',
           onPressed: _rendering
               ? null
@@ -3249,6 +3454,7 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
       ('Ctrl+Z', 'Undo'),
       ('Ctrl+Y or Ctrl+Shift+Z', 'Redo'),
       ('Ctrl+S', 'Save'),
+      ('Eyedropper, then click', 'Read a color from the preview'),
     ];
     return showDialog<void>(
       context: context,
@@ -3297,6 +3503,73 @@ class _WallpaperDesignerPageState extends State<WallpaperDesignerPage> {
       },
     );
   }
+}
+
+/// [color] as `#RRGGBB`, the form the layout's color fields take.
+String _hexOf(Color color) {
+  String part(double c) =>
+      (c * 255).round().toRadixString(16).padLeft(2, '0').toUpperCase();
+  return '#${part(color.r)}${part(color.g)}${part(color.b)}';
+}
+
+/// A rendered preview decoded to RGBA pixels, for the eyedropper.
+class _PreviewPixels {
+  _PreviewPixels(this.width, this.height, this.rgba);
+
+  final int width;
+  final int height;
+  final ByteData rgba;
+
+  static Future<_PreviewPixels?> decode(Uint8List bytes) async {
+    try {
+      final codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      final image = frame.image;
+      final data = await image.toByteData(
+        format: ui.ImageByteFormat.rawStraightRgba,
+      );
+      final pixels = data == null
+          ? null
+          : _PreviewPixels(image.width, image.height, data);
+      image.dispose();
+      codec.dispose();
+      return pixels;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The color at fractions [fx], [fy] of the width and height.
+  Color colorAt(double fx, double fy) {
+    final x = (fx * width).floor().clamp(0, width - 1);
+    final y = (fy * height).floor().clamp(0, height - 1);
+    final i = (y * width + x) * 4;
+    return Color.fromARGB(
+      255,
+      rgba.getUint8(i),
+      rgba.getUint8(i + 1),
+      rgba.getUint8(i + 2),
+    );
+  }
+}
+
+/// A square of [color] with a thin border, so light and dark colors both show.
+class _ColorSwatchBox extends StatelessWidget {
+  const _ColorSwatchBox({required this.color, required this.size});
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: size,
+    height: size,
+    decoration: BoxDecoration(
+      color: color,
+      border: Border.all(color: Theme.of(context).colorScheme.outline),
+      borderRadius: BorderRadius.circular(4),
+    ),
+  );
 }
 
 /// `#RRGGBB` or `#AARRGGBB` as a [Color], or null if invalid.
