@@ -133,6 +133,13 @@ The optional Wallpaper Designer installs a rendering script that can gather info
 
 ## Release Changelog
 
+### v3.6.1
+
+3 December 2026
+
+- Pin DisplayConfig to a specific version. This will remove other versions on a re-deploy
+- Bugfix: Issue when trying to view audio settings in the GUI when PC has no recording device
+
 ### v3.6.0
 
 3 December 2026
