@@ -13,7 +13,7 @@ BGInfo `.bgi` files aren't converted. Open the Wallpaper designer in the app (**
 1. In the app, turn on **Install Wallpaper Overlay** and select your saved layout folder. This turns off **Install BGInfo**, since only one of the two can be deployed.
 2. If audio and display are already set up on the PCs, you can leave **Audio recall** and **Display recall** off. `Cleanup.ps1` always runs and keeps the existing recall steps.
 3. Deploy to the PCs that have BGInfo.
-4. Use the **Missing Wallpaper Overlay Deployment** monitoring filter to find any PCs that still need the switch, and retry them.
+4. Use the **Missing Wallpaper Overlay Deployment** scan filter to find any PCs that still need the switch, and retry them.
 
 Users see the new wallpaper at their next login.
 

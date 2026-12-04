@@ -113,6 +113,7 @@ class FakeRendererExecutor implements CommandExecutor {
     String executable,
     List<String> arguments, {
     required String workingDirectory,
+    Duration? timeout,
   }) async {
     calls.add(arguments);
     if (executable == 'reg.exe') {
@@ -209,6 +210,97 @@ void main() {
 
     expect(checks, 1);
     expect(find.text('You are up to date'), findsNothing);
+  });
+
+  testWidgets('shows scrollable release notes at 200 percent text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final opened = <String>[];
+    final notes = [
+      '#### New Features',
+      for (var i = 0; i < 40; i++) '- Improvement number $i',
+    ].join('\n');
+
+    await tester.pumpWidget(
+      testApp(
+        webUrlLauncher: (url) async => opened.add(url),
+        updateChecker: () async => UpdateCheckResult(
+          currentVersion: '1.0.0',
+          latestVersion: '1.1.0',
+          releaseUrl: 'https://example.test/release',
+          downloadUrl: null,
+          releaseNotes: notes,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text("What's new in 1.1.0"), findsOneWidget);
+    expect(find.text('New Features'), findsOneWidget);
+    expect(find.text('Improvement number 0'), findsOneWidget);
+    final notesScroll = find.descendant(
+      of: find.byKey(const Key('releaseNotes')),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.text('Improvement number 39'),
+      200,
+      scrollable: notesScroll,
+    );
+    expect(find.text('Improvement number 39'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('viewReleaseOnGitHubButton')));
+    await tester.pump();
+    expect(opened, ['https://example.test/release']);
+  });
+
+  testWidgets('collapses and expands deployment progress', (tester) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(testApp());
+    await tester.pump();
+
+    const placeholder = 'Target progress will appear when deployment starts.';
+    final toggle = find.byKey(const Key('deploymentResultsToggle'));
+    expect(find.text(placeholder), findsOneWidget);
+    expect(find.byTooltip('Hide Deployment progress'), findsOneWidget);
+    expect(tester.getSize(toggle).height, greaterThanOrEqualTo(48));
+
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pump();
+    expect(find.text(placeholder), findsNothing);
+    expect(find.byKey(const Key('deploymentResultsSummary')), findsOneWidget);
+    expect(find.byTooltip('Show Deployment progress'), findsOneWidget);
+
+    await tester.tap(toggle);
+    await tester.pump();
+    expect(find.text(placeholder), findsOneWidget);
+  });
+
+  test('merges re-monitored results into the report in place', () {
+    MonitoringPcResult result(String pc, {bool online = true}) =>
+        MonitoringPcResult.fromJson({'pc': pc, 'online': online});
+
+    final existing = [result('PC-1'), result('PC-2'), result('PC-3')];
+    final refreshed = [result('pc-2', online: false), result('PC-4')];
+
+    final merged = mergeMonitoringResults(existing, refreshed);
+
+    expect(merged.map((item) => item.pc), ['PC-1', 'pc-2', 'PC-3', 'PC-4']);
+    expect(merged[1].online, isFalse);
+    expect(identical(merged[0], existing[0]), isTrue);
   });
 
   testWidgets('applies the saved log retention policy on startup', (
@@ -900,11 +992,9 @@ void main() {
 
     expect(find.text('Operations'), findsOneWidget);
     expect(find.text('Last action: Ready', findRichText: true), findsOneWidget);
-    expect(find.text('Monitoring results'), findsOneWidget);
+    expect(find.text('Scan results'), findsOneWidget);
     expect(
-      find.text(
-        'Select the targets above, then choose Monitor to inspect them.',
-      ),
+      find.text('Select the targets above, then choose Scan to inspect them.'),
       findsOneWidget,
     );
     expect(find.byKey(const Key('startMonitoringButton')), findsOneWidget);
@@ -932,7 +1022,7 @@ void main() {
     final settings = tester.getSemantics(
       find.byKey(const Key('settingsButton')),
     );
-    expect(monitor.label, contains('Monitor'));
+    expect(monitor.label, contains('Scan'));
     expect(monitor.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
     expect(deploy.label, contains('Deploy'));
     expect(deploy.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);

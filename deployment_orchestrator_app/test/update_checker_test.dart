@@ -48,6 +48,45 @@ void main() {
     expect(update.canInstall, isTrue);
   });
 
+  test('reads the release notes and a distinct release name', () {
+    final withNotes = parseRelease({
+      'tag_name': 'v1.2.0',
+      'name': 'Spring cleanup',
+      'body': '\n- Faster monitoring\n',
+    });
+    expect(withNotes.releaseNotes, '- Faster monitoring');
+    expect(withNotes.releaseName, 'Spring cleanup');
+
+    final plain = parseRelease({'tag_name': 'v1.2.0', 'name': 'v1.2.0'});
+    expect(plain.releaseNotes, isEmpty);
+    expect(plain.releaseName, isNull);
+  });
+
+  test('formats release notes without a Markdown renderer', () {
+    final lines = formatReleaseNotes(
+      '3 December 2026\n'
+      '\n'
+      '#### New Features\n'
+      '\n'
+      '- **Re-monitor** selected PCs\n'
+      '  - Keeps the current `filter`\n'
+      '* See [the docs](https://example.test) for details\n',
+    );
+
+    expect(lines, const [
+      ReleaseNoteLine(ReleaseNoteKind.text, '3 December 2026'),
+      ReleaseNoteLine(ReleaseNoteKind.heading, 'New Features'),
+      ReleaseNoteLine(ReleaseNoteKind.bullet, 'Re-monitor selected PCs'),
+      ReleaseNoteLine(
+        ReleaseNoteKind.bullet,
+        'Keeps the current filter',
+        level: 1,
+      ),
+      ReleaseNoteLine(ReleaseNoteKind.bullet, 'See the docs for details'),
+    ]);
+    expect(formatReleaseNotes('  \n'), isEmpty);
+  });
+
   test(
     'rejects an installer asset name that could escape the update folder',
     () {

@@ -10,6 +10,7 @@ class FakeCommandExecutor implements CommandExecutor {
 
   final Future<CommandResult> Function(String, List<String>) handler;
   final List<List<String>> calls = [];
+  final List<Duration?> timeouts = [];
   bool _cancelled = false;
 
   @override
@@ -23,8 +24,10 @@ class FakeCommandExecutor implements CommandExecutor {
     String executable,
     List<String> arguments, {
     required String workingDirectory,
+    Duration? timeout,
   }) async {
     calls.add([executable, ...arguments]);
+    timeouts.add(timeout);
     return handler(executable, arguments);
   }
 }
@@ -153,7 +156,35 @@ void main() {
       containsPair('message', 'Ping test failed'),
     );
     expect(executor.calls, hasLength(2));
+    // The execution policy check has no limit; the ping does.
+    expect(executor.timeouts, [null, CommandTimeouts.connectivity]);
   });
+
+  test(
+    'kills a command that runs past its timeout and reports a failure',
+    () async {
+      final executor = ProcessCommandExecutor();
+      final stopwatch = Stopwatch()..start();
+
+      final result = await executor.run(
+        'powershell.exe',
+        [
+          '-NoLogo',
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Write-Output started; Start-Sleep -Seconds 60',
+        ],
+        workingDirectory: projectRoot.path,
+        timeout: const Duration(seconds: 3),
+      );
+
+      expect(stopwatch.elapsed, lessThan(const Duration(seconds: 30)));
+      expect(result.exitCode, -1);
+      expect(result.stderr, contains('ERROR: Timed out after 3 second(s).'));
+    },
+    skip: Platform.isWindows ? false : 'Uses powershell.exe and taskkill.',
+  );
 
   test('deploys to localhost without requiring WinRM', () async {
     final executor = FakeCommandExecutor((_, arguments) async {
@@ -283,7 +314,7 @@ void main() {
 
     expect(pc['online'], isFalse);
     expect(pc['winrm'], isFalse);
-    expect(pc['error'], startsWith('Invalid PowerShell monitoring result:'));
+    expect(pc['error'], startsWith('Invalid PowerShell scan result:'));
     expect(pc['audio_device_cmdlets_versions'], isEmpty);
   });
 

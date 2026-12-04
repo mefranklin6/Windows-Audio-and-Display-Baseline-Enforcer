@@ -35,7 +35,7 @@ iscc.exe "/DAppVersion=1.0.0" "/DSourceDir=$releaseDir" "/DRepoRoot=$repoRoot" "
 
 PowerShell is linted by PSScriptAnalyzer in CI (`.github/workflows/powershell.yml`) on pushes and PRs to main. `.github/workflows/test.yml` runs the app tests, the opt-in renderer tests, and `tests/powershell/Test-StartupBatch.ps1`, which runs the real overlay installer and Cleanup on the disposable runner. That script changes `C:\ProgramData`, so it refuses to run outside GitHub Actions without `-DisposableMachine`. To check locally: `Invoke-ScriptAnalyzer -Path . -Recurse`.
 
-Releases: pushing a tag `vMAJOR.MINOR.PATCH` triggers `.github/workflows/build-windows.yml`. It tests, builds with `APP_VERSION` set from the tag, packages with `installer/windows-setup.iss`, and publishes a GitHub Release with a SHA-256 checksum. The `pubspec.yaml` version is not the source of truth. `update_checker.dart` reads `APP_VERSION` (default `1.0.0`). Release notes live in the "Release Changelog" section of the root `README.md`.
+Releases: pushing a tag `vMAJOR.MINOR.PATCH` triggers `.github/workflows/build-windows.yml`. It tests, builds with `APP_VERSION` set from the tag, packages with `installer/windows-setup.iss`, and publishes a GitHub Release with a SHA-256 checksum. The `pubspec.yaml` version is not the source of truth. `update_checker.dart` reads `APP_VERSION` (default `1.0.0`). Release notes live in the "Release Changelog" section of the root `README.md`. The workflow copies the matching `### vX.Y.Z` section into the GitHub Release body, and the in-app updater shows that body. Add the changelog entry before tagging; without one, the release falls back to GitHub's generated notes.
 
 ## Architecture
 
@@ -50,7 +50,7 @@ Releases: pushing a tag `vMAJOR.MINOR.PATCH` triggers `.github/workflows/build-w
   3. `InstallBGInfo.ps1` (legacy) or `InstallWallpaperOverlay.ps1`; the app enables only one
   4. `Cleanup.ps1` (always runs)
   5. `AddShortcuts.ps1`
-- **Installer script calling convention:** `<script> <PC> false [bgInfoFolder | wallpaperOverlayFolder]`. The second positional argument is the string `"true"`/`"false"` for `$standalone`, a holdover from the old Python orchestrator. When it is `"false"`, the orchestrator has already done the ping and the `C:\ProgramData\CTS` setup.
+- **Installer script calling convention:** `<script> <PC> false [bgInfoFolder | wallpaperOverlayFolder]`. The second positional argument is the string `"true"`/`"false"` for `$standalone`, a holdover from the old Python orchestrator. When it is `"false"`, the orchestrator has already done the ping.
 - **Script output protocol:** the orchestrator parses each stdout/stderr line for a leading `DEBUG|INFO|WARNING|WARN|ERROR|FATAL|CRITICAL` prefix, optionally followed by `:` or `-`. These lines drive per-script and per-PC severity in the UI. Unprefixed stderr lines count as ERROR, and a non-zero exit code is an error. Scripts should emit `Write-Output "INFO: ..."` / `"WARNING: ..."` / `"ERROR: ..."`.
 - **Monitoring:** `utility_scripts/MonitorTarget.ps1 -ComputerName <pc>` must print a single compressed JSON object as its **last stdout line**. Dart decodes it and adds local deployment, backup and uninstall records from `historyRoot`.
 - Audio/display config viewing, editing and backup/restore (`audio_configuration.dart`, `display_configuration.dart`, `configuration_backup.dart`) read and write target files directly over the admin share `\\<pc>\C$\ProgramData\CTS`, not over WinRM.

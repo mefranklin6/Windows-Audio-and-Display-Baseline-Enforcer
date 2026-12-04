@@ -30,13 +30,28 @@ class PowerShellExecutionPolicyException implements Exception {
 abstract interface class CommandExecutor {
   bool get isCancelled;
 
+  /// Runs a command to completion. With [timeout], a command still running
+  /// after that long is killed (with its child processes) and reported as a
+  /// failure, so one unresponsive target can't hold a worker forever.
   Future<CommandResult> run(
     String executable,
     List<String> arguments, {
     required String workingDirectory,
+    Duration? timeout,
   });
 
   void cancel();
+}
+
+/// How long each kind of command may run before it is treated as hung.
+abstract final class CommandTimeouts {
+  static const Duration connectivity = Duration(minutes: 2);
+  static const Duration installerScript = Duration(minutes: 20);
+  static const Duration monitoring = Duration(minutes: 10);
+  static const Duration uninstall = Duration(minutes: 10);
+
+  /// Extra time to collect output after a timed-out process is killed.
+  static const Duration drainAfterKill = Duration(seconds: 30);
 }
 
 class ProcessCommandExecutor implements CommandExecutor {
@@ -51,6 +66,7 @@ class ProcessCommandExecutor implements CommandExecutor {
     String executable,
     List<String> arguments, {
     required String workingDirectory,
+    Duration? timeout,
   }) async {
     if (_cancelled) {
       return const CommandResult(exitCode: -1, stderr: 'Operation cancelled.');
@@ -62,7 +78,14 @@ class ProcessCommandExecutor implements CommandExecutor {
       runInShell: false,
     );
     _active.add(process);
-    if (_cancelled) process.kill();
+    if (_cancelled) _killProcessTree(process);
+    var timedOut = false;
+    final timer = timeout == null
+        ? null
+        : Timer(timeout, () {
+            timedOut = true;
+            _killProcessTree(process);
+          });
     try {
       final outputFuture = process.stdout
           .transform(const Utf8Decoder(allowMalformed: true))
@@ -70,17 +93,41 @@ class ProcessCommandExecutor implements CommandExecutor {
       final errorFuture = process.stderr
           .transform(const Utf8Decoder(allowMalformed: true))
           .join();
-      final results = await Future.wait<Object>([
+      var completed = Future.wait<Object>([
         process.exitCode,
         outputFuture,
         errorFuture,
       ]);
+      if (timeout != null) {
+        completed = completed.timeout(timeout + CommandTimeouts.drainAfterKill);
+      }
+      final List<Object> results;
+      try {
+        results = await completed;
+      } on TimeoutException {
+        return CommandResult(
+          exitCode: -1,
+          stderr: 'ERROR: Timed out after ${_describe(timeout!)}.',
+        );
+      }
+      if (timedOut) {
+        final stderr = results[2] as String;
+        return CommandResult(
+          exitCode: -1,
+          stdout: results[1] as String,
+          stderr: [
+            if (stderr.trim().isNotEmpty) stderr.trimRight(),
+            'ERROR: Timed out after ${_describe(timeout!)}.',
+          ].join('\n'),
+        );
+      }
       return CommandResult(
         exitCode: results[0] as int,
         stdout: results[1] as String,
         stderr: results[2] as String,
       );
     } finally {
+      timer?.cancel();
       _active.remove(process);
     }
   }
@@ -89,9 +136,29 @@ class ProcessCommandExecutor implements CommandExecutor {
   void cancel() {
     _cancelled = true;
     for (final process in _active.toList()) {
-      process.kill();
+      _killProcessTree(process);
     }
   }
+
+  /// Kills [process] and its children. `Process.kill` on Windows ends only
+  /// the process itself; a surviving child can keep the output pipes open,
+  /// so the run would never finish.
+  static void _killProcessTree(Process process) {
+    if (!Platform.isWindows) {
+      process.kill();
+      return;
+    }
+    Process.run('taskkill.exe', [
+      '/T',
+      '/F',
+      '/PID',
+      '${process.pid}',
+    ]).then<void>((_) {}, onError: (Object _) => process.kill());
+  }
+
+  static String _describe(Duration duration) => duration.inMinutes >= 1
+      ? '${duration.inMinutes} minute(s)'
+      : '${duration.inSeconds} second(s)';
 }
 
 /// A long-running child process, such as the Wallpaper Overlay preview
@@ -235,17 +302,14 @@ class NativeOrchestrator {
         try {
           return await _inspectTarget(pc);
         } on Object catch (error, stackTrace) {
-          _log('ERROR', '$pc: Unexpected monitoring failure: $error');
+          _log('ERROR', '$pc: Unexpected scan failure: $error');
           _log('DEBUG', '$pc: $stackTrace');
           final result = await _failedMonitoringResult(pc, '$error');
           onMonitoringProgress?.call(pc);
           return result;
         }
       });
-      _log(
-        'INFO',
-        'Monitoring complete for ${normalizedTargets.length} target(s)',
-      );
+      _log('INFO', 'Scan complete for ${normalizedTargets.length} target(s)');
       return {'log_file': logFile.absolute.path, 'pcs': results};
     } finally {
       await _closeLog();
@@ -458,6 +522,7 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
       _powerShellArguments(['ping', '-n', '1', pc]),
       pc: pc,
       action: 'Ping test',
+      timeout: CommandTimeouts.connectivity,
     );
     if (ping == null || ping.exitCode != 0) {
       _log('WARNING', '$pc: Ping test failed');
@@ -480,6 +545,7 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
         ]),
         pc: pc,
         action: 'WinRM test',
+        timeout: CommandTimeouts.connectivity,
       );
       if (winRm == null || winRm.exitCode != 0) {
         _log('ERROR', '$pc: WinRM test failed');
@@ -524,6 +590,7 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
         arguments,
         pc: pc,
         action: script,
+        timeout: CommandTimeouts.installerScript,
       );
       if (completed == null) {
         _recordScriptEvent(
@@ -568,6 +635,7 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
       ]),
       pc: pc,
       action: 'Uninstall',
+      timeout: CommandTimeouts.uninstall,
     );
     if (completed == null) {
       return <String, dynamic>{
@@ -618,12 +686,14 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
     List<String> arguments, {
     required String pc,
     required String action,
+    required Duration timeout,
   }) async {
     try {
       return await executor.run(
         executable,
         arguments,
         workingDirectory: projectRoot,
+        timeout: timeout,
       );
     } on ProcessException catch (error) {
       _log('FATAL', '$pc: $action: Could not start process: ${error.message}');
@@ -790,10 +860,10 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
   }
 
   Future<Map<String, dynamic>> _inspectTarget(String pc) async {
-    _log('INFO', '$pc: Monitoring started');
+    _log('INFO', '$pc: Scan started');
     Map<String, dynamic> result;
     if (executor.isCancelled) {
-      result = await _failedMonitoringResult(pc, 'Monitoring cancelled.');
+      result = await _failedMonitoringResult(pc, 'Scan cancelled.');
     } else {
       final completed = await _safeRun(
         'powershell.exe',
@@ -804,7 +874,8 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
           pc,
         ]),
         pc: pc,
-        action: 'Monitoring',
+        action: 'Scan',
+        timeout: CommandTimeouts.monitoring,
       );
       final outputLines =
           completed?.stdout
@@ -816,8 +887,8 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
       if (completed == null || completed.exitCode != 0 || outputLines.isEmpty) {
         final message = completed?.stderr.trim().isNotEmpty == true
             ? completed!.stderr.trim()
-            : 'PowerShell returned no monitoring result.';
-        _log('ERROR', '$pc: Monitoring failed: $message');
+            : 'PowerShell returned no scan result.';
+        _log('ERROR', '$pc: Scan failed: $message');
         result = await _failedMonitoringResult(pc, message);
       } else {
         try {
@@ -832,13 +903,13 @@ if ($effective -in @('Restricted', 'AllSigned')) { exit 13 }
               : result['winrm'] == true
               ? 'complete'
               : 'error';
-          _log('INFO', '$pc: Monitoring complete ($status)');
+          _log('INFO', '$pc: Scan complete ($status)');
         } on FormatException catch (error) {
-          final message = 'Invalid PowerShell monitoring result: $error';
+          final message = 'Invalid PowerShell scan result: $error';
           _log('ERROR', '$pc: $message');
           result = await _failedMonitoringResult(pc, message);
         } on TypeError catch (error) {
-          final message = 'Invalid PowerShell monitoring result: $error';
+          final message = 'Invalid PowerShell scan result: $error';
           _log('ERROR', '$pc: $message');
           result = await _failedMonitoringResult(pc, message);
         }

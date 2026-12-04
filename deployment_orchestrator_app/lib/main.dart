@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
@@ -9,10 +10,12 @@ import 'app_settings.dart';
 import 'audio_configuration.dart';
 import 'configuration_backup.dart';
 import 'display_configuration.dart';
+import 'log_buffer.dart';
 import 'log_formatting.dart';
 import 'log_management.dart';
 import 'monitoring_report_export.dart';
 import 'native_orchestrator.dart';
+import 'pinned_modules.dart';
 import 'update_checker.dart';
 import 'wallpaper_designer.dart';
 import 'wallpaper_overlay.dart';
@@ -411,6 +414,10 @@ class _DeploymentOrchestratorAppState extends State<DeploymentOrchestratorApp> {
   }
 }
 
+/// The most targets processed at once. Each runs its own powershell.exe, so
+/// very high values can exhaust memory on the admin PC.
+const int maxWorkerLimit = 64;
+
 enum TargetSource { file, direct }
 
 enum PcProgress { queued, running, complete, offline, warning, error, fatal }
@@ -431,9 +438,42 @@ enum MonitoringFilter {
   missingWallpaperOverlay,
   missingAudioDeviceCmdlets,
   missingDisplayConfig,
+  audioDeviceCmdletsNotPinned,
+  displayConfigNotPinned,
 }
 
 enum MonitoringComponentStatus { present, missing, notDeployed, unknown }
+
+typedef _MonitoringViewKey = (
+  List<MonitoringPcResult>,
+  MonitoringFilter,
+  String,
+  String,
+  PinnedModuleVersions?,
+);
+
+class _MonitoringView {
+  const _MonitoringView({
+    required this.key,
+    required this.filteredResults,
+    required this.filterCounts,
+    required this.deviceNames,
+    required this.anyRestorable,
+  });
+
+  final _MonitoringViewKey key;
+  final List<MonitoringPcResult> filteredResults;
+  final Map<MonitoringFilter, int> filterCounts;
+  final Set<String> deviceNames;
+  final bool anyRestorable;
+
+  bool matches(_MonitoringViewKey other) =>
+      identical(key.$1, other.$1) &&
+      key.$2 == other.$2 &&
+      key.$3 == other.$3 &&
+      key.$4 == other.$4 &&
+      identical(key.$5, other.$5);
+}
 
 bool shouldShowMissingAvConfigurationHelp(
   MonitoringComponentStatus audioStatus,
@@ -785,6 +825,23 @@ String filterDetailedLog(String output, {String? selectedPc}) {
       .join('\n');
 }
 
+/// Replaces results in [existing] with [refreshed] ones for the same PC
+/// (ignoring case) and appends PCs that weren't there. Order is preserved.
+List<MonitoringPcResult> mergeMonitoringResults(
+  List<MonitoringPcResult> existing,
+  List<MonitoringPcResult> refreshed,
+) {
+  final byPc = {
+    for (final result in refreshed) result.pc.toLowerCase(): result,
+  };
+  final merged = <MonitoringPcResult>[];
+  for (final result in existing) {
+    merged.add(byPc.remove(result.pc.toLowerCase()) ?? result);
+  }
+  merged.addAll(byPc.values);
+  return merged;
+}
+
 List<String> filterPcChoices(Iterable<String> pcs, String query) {
   final normalizedQuery = query.trim().toLowerCase();
   return pcs
@@ -1086,19 +1143,27 @@ class _DeploymentPageState extends State<DeploymentPage> {
   NativeOrchestrator? _deploymentOrchestrator;
   NativeOrchestrator? _monitoringOrchestrator;
   NativeOrchestrator? _uninstallOrchestrator;
-  String _output = '';
+  final LogBuffer _log = LogBuffer();
+  Timer? _uiFlushTimer;
+  final Map<Key, ScrollController> _tileGridScrollControllers = {};
+  bool _deploymentResultsExpanded = true;
+  bool _monitoringResultsExpanded = true;
+  PinnedModuleVersions? _pinnedModules;
+  Expando<Set<MonitoringFilter>> _monitoringFilterCache = Expando();
+  _MonitoringView? _monitoringViewCache;
   String _status = 'Ready';
   String? _detailedLogPath;
-  final Map<String, int> _detailedLogOffsets = {};
   List<String> _knownTargets = const [];
-  Map<String, PcProgress> _pcProgress = const {};
-  Set<String> _finishedTargets = const {};
+  // Mutated in place while a run streams log lines; see _updateProgressFromLog.
+  Map<String, PcProgress> _pcProgress = <String, PcProgress>{};
+  Set<String> _finishedTargets = <String>{};
   Map<String, List<ScriptDeploymentResult>> _scriptResultsByPc = const {};
   String _monitorStatus = 'Ready';
   String _uninstallStatus = 'Ready';
   String _backupStatus = 'Ready';
   String _restoreStatus = 'Ready';
   String _lastActionStatus = 'Ready';
+  DateTime _lastProgressAnnouncement = DateTime.fromMillisecondsSinceEpoch(0);
   int _backupProgressCompleted = 0;
   int _backupProgressTotal = 0;
   int _restoreProgressCompleted = 0;
@@ -1222,9 +1287,14 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _settingsSaveTimer!.cancel();
       unawaited(widget.onSettingsChanged(_settingsPayload()));
     }
+    _uiFlushTimer?.cancel();
     _deploymentOrchestrator?.cancel();
     _monitoringOrchestrator?.cancel();
     _uninstallOrchestrator?.cancel();
+    _log.dispose();
+    for (final controller in _tileGridScrollControllers.values) {
+      controller.dispose();
+    }
     _projectRootController.dispose();
     _targetsFilePathController.dispose();
     _targetsController.dispose();
@@ -1405,15 +1475,15 @@ class _DeploymentPageState extends State<DeploymentPage> {
               ),
             ],
           ),
-          content: Text(
-            update.updateAvailable
-                ? update.canInstall
-                      ? 'Version ${update.latestVersion} is available. You have version ${update.currentVersion}.\n\n'
-                            'The app will close while the update is installed, then reopen automatically.'
-                      : 'Version ${update.latestVersion} is available. You have version ${update.currentVersion}.'
-                : 'Version ${update.currentVersion} is the latest release.',
-          ),
+          content: _buildUpdateDialogContent(dialogContext, update),
           actions: [
+            if (update.updateAvailable)
+              TextButton.icon(
+                key: const Key('viewReleaseOnGitHubButton'),
+                onPressed: () => _openReleasePage(update.releaseUrl),
+                icon: const Icon(Icons.open_in_new),
+                label: const Text('View on GitHub'),
+              ),
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(),
               child: const Text('Close'),
@@ -1431,13 +1501,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
               FilledButton.icon(
                 onPressed: () async {
                   Navigator.of(dialogContext).pop();
-                  try {
-                    await openWebUrl(update.preferredUrl);
-                  } on Object catch (error) {
-                    if (mounted) {
-                      _showErrorMessage('Could not open the update: $error');
-                    }
-                  }
+                  await _openReleasePage(update.preferredUrl);
                 },
                 icon: const Icon(Icons.open_in_new),
                 label: const Text('Open release'),
@@ -1452,6 +1516,115 @@ class _DeploymentPageState extends State<DeploymentPage> {
     } finally {
       if (mounted) setState(() => _checkingForUpdates = false);
     }
+  }
+
+  Future<void> _openReleasePage(String url) async {
+    try {
+      await widget.webUrlLauncher(url);
+    } on Object catch (error) {
+      if (mounted) _showErrorMessage('Could not open the update: $error');
+    }
+  }
+
+  Widget _buildUpdateDialogContent(
+    BuildContext dialogContext,
+    UpdateCheckResult update,
+  ) {
+    final summary = Text(
+      update.updateAvailable
+          ? update.canInstall
+                ? 'Version ${update.latestVersion} is available. You have version ${update.currentVersion}.\n\n'
+                      'The app will close while the update is installed, then reopen automatically.'
+                : 'Version ${update.latestVersion} is available. You have version ${update.currentVersion}.'
+          : 'Version ${update.currentVersion} is the latest release.',
+    );
+    final notes = update.updateAvailable
+        ? formatReleaseNotes(update.releaseNotes)
+        : const <ReleaseNoteLine>[];
+    if (notes.isEmpty) return summary;
+
+    final theme = Theme.of(dialogContext);
+    final title = update.releaseName == null
+        ? "What's new in ${update.latestVersion}"
+        : "What's new in ${update.latestVersion}: ${update.releaseName}";
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: 640,
+        maxHeight: (MediaQuery.sizeOf(dialogContext).height - 260).clamp(
+          200,
+          520,
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          summary,
+          const SizedBox(height: 16),
+          Semantics(
+            header: true,
+            child: Text(title, style: theme.textTheme.titleMedium),
+          ),
+          const SizedBox(height: 8),
+          Flexible(
+            child: Container(
+              key: const Key('releaseNotes'),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: theme.colorScheme.outlineVariant),
+              ),
+              child: Scrollbar(
+                thumbVisibility: true,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(12),
+                  child: SelectionArea(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final line in notes)
+                          _buildReleaseNoteLine(theme, line),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildReleaseNoteLine(ThemeData theme, ReleaseNoteLine line) {
+    return switch (line.kind) {
+      ReleaseNoteKind.heading => Padding(
+        padding: const EdgeInsets.only(top: 8, bottom: 4),
+        child: Semantics(
+          header: true,
+          child: Text(
+            line.text,
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ),
+      ReleaseNoteKind.bullet => Padding(
+        padding: EdgeInsets.only(left: 4 + line.level * 16.0, bottom: 4),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const ExcludeSemantics(child: Text('•  ')),
+            Expanded(child: Text(line.text)),
+          ],
+        ),
+      ),
+      ReleaseNoteKind.text => Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Text(line.text),
+      ),
+    };
   }
 
   Future<void> _downloadAndInstallUpdate(UpdateCheckResult update) async {
@@ -1612,9 +1785,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
       return;
     }
     final workers = int.tryParse(_workersController.text.trim());
-    if (workers == null || workers < 1) {
+    if (workers == null || workers < 1 || workers > maxWorkerLimit) {
       _showActionNeededMessage(
-        'Maximum workers must be a whole number of at least 1.',
+        'Maximum workers must be a whole number from 1 to $maxWorkerLimit.',
       );
       return;
     }
@@ -1674,7 +1847,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
           _backupProgressCompleted = checked;
           if (!_configurationStopRequested) {
             _backupStatus = 'Checking targets… $checked of ${targets.length}';
-            _lastActionStatus = 'Backup: $_backupStatus';
+            _announceProgress('Backup: $_backupStatus');
           }
         });
       }
@@ -1817,7 +1990,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
           _backupProgressCompleted = completed;
           if (!_configurationStopRequested) {
             _backupStatus = 'Backing up… $completed of ${targets.length}';
-            _lastActionStatus = 'Backup: $_backupStatus';
+            _announceProgress('Backup: $_backupStatus');
           }
         });
       }
@@ -1880,7 +2053,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     final targets = includedFilesByPc.keys.toList();
     if (targets.isEmpty) {
       _showActionNeededMessage(
-        'No monitored PCs are missing local configurations.',
+        'No scanned PCs are missing local configurations.',
       );
       return;
     }
@@ -1984,9 +2157,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
     Map<String, Set<String>>? includedFilesByPc,
   }) async {
     final workers = int.tryParse(_workersController.text.trim());
-    if (workers == null || workers < 1) {
+    if (workers == null || workers < 1 || workers > maxWorkerLimit) {
       _showActionNeededMessage(
-        'Maximum workers must be a whole number of at least 1.',
+        'Maximum workers must be a whole number from 1 to $maxWorkerLimit.',
       );
       return;
     }
@@ -2040,7 +2213,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
           _restoreProgressCompleted = checked;
           if (!_configurationStopRequested) {
             _restoreStatus = 'Preparing restore… $checked of ${targets.length}';
-            _lastActionStatus = 'Restore: $_restoreStatus';
+            _announceProgress('Restore: $_restoreStatus');
           }
         });
       }
@@ -2104,7 +2277,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
             setState(() {
               _restoreProgressCompleted = completed;
               _restoreStatus = 'Restoring… $completed of ${targets.length}';
-              _lastActionStatus = 'Restore: $_restoreStatus';
+              _announceProgress('Restore: $_restoreStatus');
             });
           }
           continue;
@@ -2175,7 +2348,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
               _restoreProgressCompleted = completed;
               if (!_configurationStopRequested) {
                 _restoreStatus = 'Restoring… $completed of ${targets.length}';
-                _lastActionStatus = 'Restore: $_restoreStatus';
+                _announceProgress('Restore: $_restoreStatus');
               }
             });
           }
@@ -2932,21 +3105,14 @@ class _DeploymentPageState extends State<DeploymentPage> {
     try {
       final contents = await File(path).readAsString();
       if (!mounted) return;
-      final previousLength = _detailedLogOffsets[path] ?? 0;
-      if (contents.length > previousLength) {
-        final newContents = contents.substring(previousLength).trimRight();
-        if (newContents.isNotEmpty) {
-          final separator = previousLength == 0
-              ? '\n\n===== Detailed log: $path =====\n'
-              : '\n';
-          setState(() {
-            _output = _output.isEmpty
-                ? '$separator$newContents'.trimLeft()
-                : '$_output$separator$newContents';
-          });
-        }
-      }
-      _detailedLogOffsets[path] = contents.length;
+      // Replace rather than append: the in-app log already holds the same
+      // lines the orchestrator wrote to the file.
+      _log.replaceAll([
+        ...const LineSplitter().convert(contents.trimRight()),
+        for (final entry in _scriptResultsByPc.entries)
+          ..._scriptStatusLines(entry.key, entry.value),
+      ]);
+      _flushUiNow();
     } on FileSystemException catch (error) {
       if (!mounted) return;
       if (showErrors) {
@@ -2955,21 +3121,24 @@ class _DeploymentPageState extends State<DeploymentPage> {
     }
   }
 
-  String _filteredOutputFor(String? selectedPc) {
-    return filterDetailedLog(_output, selectedPc: selectedPc);
-  }
-
   Future<void> _showDetailedLogModal({String? initialPc}) async {
-    if (_detailedLogPath != null) {
+    // Only fall back to the file when nothing is in memory, for example after
+    // the in-app log was cleared. Otherwise the file would duplicate it.
+    if (_detailedLogPath != null && _log.isEmpty) {
       await _loadDetailedLogFile(showErrors: false);
     }
     if (!mounted) return;
     var selectedPc = initialPc;
+    // Filtering runs only when the log or the selected PC changes, not on
+    // every rebuild of the dialog.
+    var cachedVersion = -1;
+    String? cachedPc;
+    var filteredLines = const <String>[];
+    var followTail = true;
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) {
-          final filteredOutput = _filteredOutputFor(selectedPc);
           final selectedScriptResults = selectedPc == null
               ? const <ScriptDeploymentResult>[]
               : completeScriptStatusList(
@@ -3108,29 +3277,100 @@ class _DeploymentPageState extends State<DeploymentPage> {
                         borderRadius: BorderRadius.circular(8),
                       ),
                       padding: const EdgeInsets.all(12),
-                      child: Scrollbar(
-                        controller: _outputScrollController,
-                        thumbVisibility: true,
-                        child: SingleChildScrollView(
-                          controller: _outputScrollController,
-                          child: SelectableText.rich(
-                            TextSpan(
-                              style: const TextStyle(
-                                color: Color(0xffd1d5db),
-                                fontFamily: 'monospace',
-                                fontSize: 13,
+                      // Rebuilds when new lines are published, so the dialog
+                      // stays live during a run. Lines are built lazily: a
+                      // single text block of a large log is slow to lay out
+                      // and can exhaust memory.
+                      child: ListenableBuilder(
+                        listenable: _log,
+                        builder: (context, _) {
+                          if (cachedVersion != _log.version ||
+                              cachedPc != selectedPc) {
+                            cachedVersion = _log.version;
+                            cachedPc = selectedPc;
+                            filteredLines = filterLogLines(
+                              _log.lines,
+                              selectedPc: selectedPc,
+                            );
+                            if (followTail) {
+                              WidgetsBinding.instance.addPostFrameCallback((_) {
+                                if (_outputScrollController.hasClients) {
+                                  _outputScrollController.jumpTo(
+                                    _outputScrollController
+                                        .position
+                                        .maxScrollExtent,
+                                  );
+                                }
+                              });
+                            }
+                          }
+                          const logStyle = TextStyle(
+                            color: Color(0xffd1d5db),
+                            fontFamily: 'monospace',
+                            fontSize: 13,
+                          );
+                          final placeholder = _log.isEmpty
+                              ? 'No detailed log output is available.'
+                              : filteredLines.isEmpty
+                              ? 'No log entries for the selected PC.'
+                              : null;
+                          final trimmed = _log.trimmedLineCount;
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (trimmed > 0)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 8),
+                                  child: Text(
+                                    'Showing the most recent '
+                                    '${_log.length} lines; $trimmed earlier '
+                                    'lines are only in the log file'
+                                    '${_detailedLogPath == null ? '' : ' (${_detailedLogPath!})'}.',
+                                    style: logStyle.copyWith(
+                                      color: const Color(0xfffbbf24),
+                                    ),
+                                  ),
+                                ),
+                              Expanded(
+                                child:
+                                    NotificationListener<
+                                      UserScrollNotification
+                                    >(
+                                      onNotification: (notification) {
+                                        final position = notification.metrics;
+                                        followTail =
+                                            position.pixels >=
+                                            position.maxScrollExtent - 24;
+                                        return false;
+                                      },
+                                      child: Scrollbar(
+                                        controller: _outputScrollController,
+                                        thumbVisibility: true,
+                                        child: SelectionArea(
+                                          child: ListView.builder(
+                                            key: const Key('outputText'),
+                                            controller: _outputScrollController,
+                                            itemCount: placeholder == null
+                                                ? filteredLines.length
+                                                : 1,
+                                            itemBuilder: (context, index) =>
+                                                Text.rich(
+                                                  TextSpan(
+                                                    style: logStyle,
+                                                    children: buildSeveritySpans(
+                                                      placeholder ??
+                                                          filteredLines[index],
+                                                    ),
+                                                  ),
+                                                ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
                               ),
-                              children: buildSeveritySpans(
-                                _output.isEmpty
-                                    ? 'No detailed log output is available.'
-                                    : filteredOutput.isEmpty
-                                    ? 'No log entries for the selected PC.'
-                                    : filteredOutput,
-                              ),
-                            ),
-                            key: const Key('outputText'),
-                          ),
-                        ),
+                            ],
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -3170,11 +3410,15 @@ class _DeploymentPageState extends State<DeploymentPage> {
     };
   }
 
+  static final RegExp _progressLinePattern = RegExp(
+    r'\b(DEBUG|INFO|WARNING|WARN|ERROR|FATAL|CRITICAL)\s+([^:\s]+):\s*(.*)$',
+    caseSensitive: false,
+  );
+
+  /// Updates per-PC progress from a log line. It changes the maps in place
+  /// without rebuilding; [_appendOutput] schedules the rebuild.
   void _updateProgressFromLog(String line) {
-    final match = RegExp(
-      r'\b(DEBUG|INFO|WARNING|WARN|ERROR|FATAL|CRITICAL)\s+([^:\s]+):\s*(.*)$',
-      caseSensitive: false,
-    ).firstMatch(line);
+    final match = _progressLinePattern.firstMatch(line);
     if (match == null) return;
     final pc = match.group(2)!;
     if (!_pcProgress.containsKey(pc)) return;
@@ -3194,18 +3438,10 @@ class _DeploymentPageState extends State<DeploymentPage> {
           };
     final current = _pcProgress[pc]!;
     final targetFinished = message.startsWith('Deployment complete');
-    if (_progressRank(next) < _progressRank(current)) {
-      if (targetFinished) {
-        setState(() => _finishedTargets = {..._finishedTargets, pc});
-      }
-      return;
+    if (targetFinished) _finishedTargets.add(pc);
+    if (_progressRank(next) >= _progressRank(current)) {
+      _pcProgress[pc] = next;
     }
-    setState(() {
-      _pcProgress = {..._pcProgress, pc: next};
-      if (targetFinished) {
-        _finishedTargets = {..._finishedTargets, pc};
-      }
-    });
   }
 
   Future<DeploymentReport?> _startDeployment({
@@ -3224,9 +3460,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _showErrorMessage('The installer_scripts folder was not found.');
       return null;
     }
-    if (workers == null || workers < 1) {
+    if (workers == null || workers < 1 || workers > maxWorkerLimit) {
       _showActionNeededMessage(
-        'Maximum workers must be a whole number of at least 1.',
+        'Maximum workers must be a whole number from 1 to $maxWorkerLimit.',
       );
       return null;
     }
@@ -3276,9 +3512,15 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _pcProgress = {
         for (final target in deploymentTargets) target: PcProgress.queued,
       };
-      _finishedTargets = const {};
+      _finishedTargets = <String>{};
+      _scriptResultsByPc = const {};
       _stopRequested = false;
+      _deploymentResultsExpanded = true;
     });
+    // The log file on disk keeps the full history; the in-app log shows the
+    // current run so it doesn't grow for the life of the app.
+    _log.clear();
+    _log.publish();
 
     final orchestrator = NativeOrchestrator(
       projectRoot: root,
@@ -3332,6 +3574,24 @@ class _DeploymentPageState extends State<DeploymentPage> {
             : '$operationName finished successfully';
         _lastActionStatus = 'Deployment: $_status';
       });
+      if (targetsOverride != null && !_stopRequested && mounted) {
+        final redeployed = report.pcs.map((result) => result.pc).toList();
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                'Redeployed ${redeployed.length} PC(s). Rescan them to '
+                'refresh the scan results.',
+              ),
+              action: SnackBarAction(
+                label: 'Rescan these PCs',
+                onPressed: () =>
+                    unawaited(_startMonitoring(targetsOverride: redeployed)),
+              ),
+            ),
+          );
+      }
       if (!_stopRequested && reportHasProblems) {
         final details = report.pcs
             .where((result) => result.hasProblems)
@@ -3376,9 +3636,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _showErrorMessage('The installer_scripts folder was not found.');
       return null;
     }
-    if (workers == null || workers < 1) {
+    if (workers == null || workers < 1 || workers > maxWorkerLimit) {
       _showActionNeededMessage(
-        'Maximum workers must be a whole number of at least 1.',
+        'Maximum workers must be a whole number from 1 to $maxWorkerLimit.',
       );
       return null;
     }
@@ -3467,7 +3727,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
     }
   }
 
-  Future<void> _startMonitoring() async {
+  /// Monitors the configured targets, or with [targetsOverride] re-monitors
+  /// just those PCs and merges their results into the existing report.
+  Future<void> _startMonitoring({List<String>? targetsOverride}) async {
     if (_controlsLocked) {
       _showActionNeededMessage('Wait for the current operation to finish.');
       return;
@@ -3481,19 +3743,23 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _showErrorMessage('utility_scripts\\MonitorTarget.ps1 was not found.');
       return;
     }
-    if (workers == null || workers < 1) {
+    if (workers == null || workers < 1 || workers > maxWorkerLimit) {
       _showActionNeededMessage(
-        'Maximum workers must be a whole number of at least 1.',
+        'Maximum workers must be a whole number from 1 to $maxWorkerLimit.',
       );
       return;
     }
-    if (_targetSource == TargetSource.direct && directTargets.isEmpty) {
+    if (targetsOverride == null &&
+        _targetSource == TargetSource.direct &&
+        directTargets.isEmpty) {
       _showActionNeededMessage('Enter at least one target PC.');
       return;
     }
 
     final List<String> targets;
-    if (_targetSource == TargetSource.direct) {
+    if (targetsOverride != null) {
+      targets = targetsOverride;
+    } else if (_targetSource == TargetSource.direct) {
       targets = directTargets;
     } else {
       final fileTargets = await _loadValidatedTargets();
@@ -3504,14 +3770,25 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _showActionNeededMessage('No target PCs were provided.');
       return;
     }
+    final isPartial = targetsOverride != null;
+    final pins = await readPinnedModuleVersions(root);
+    if (!mounted) return;
     setState(() {
       _isMonitoring = true;
-      _monitorStatus = 'Monitoring ${targets.length} target(s)…';
-      _lastActionStatus = 'Monitoring: $_monitorStatus';
+      _monitorStatus = isPartial
+          ? 'Rescanning ${targets.length} selected PC(s)…'
+          : 'Scanning ${targets.length} target(s)…';
+      _lastActionStatus = 'Scan: $_monitorStatus';
       _monitorTargets = targets;
-      _monitorCompletedTargets = const {};
-      _monitorResults = const [];
-      _monitorFilter = MonitoringFilter.all;
+      _monitorCompletedTargets = <String>{};
+      _setPinnedModules(pins);
+      // A partial run keeps the report, filter and searches so the user sees
+      // the refreshed PCs in place.
+      if (!isPartial) {
+        _monitorResults = const [];
+        _monitorFilter = MonitoringFilter.all;
+        _monitoringResultsExpanded = true;
+      }
       _monitorStopRequested = false;
     });
 
@@ -3521,9 +3798,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
       maxWorkers: workers,
       onMonitoringProgress: (pc) {
         if (!mounted) return;
-        setState(() {
-          _monitorCompletedTargets = {..._monitorCompletedTargets, pc};
-        });
+        // The progress text reads this set; rebuild on the batch timer.
+        _monitorCompletedTargets.add(pc);
+        _scheduleUiFlush();
       },
     );
     _monitoringOrchestrator = orchestrator;
@@ -3535,23 +3812,39 @@ class _DeploymentPageState extends State<DeploymentPage> {
       setState(() {
         _monitoringOrchestrator = null;
         _isMonitoring = false;
-        _monitorResults = report.pcs;
+        _monitorResults = isPartial
+            ? mergeMonitoringResults(_monitorResults, report.pcs)
+            : report.pcs;
         _monitorCompletedTargets = _monitorTargets.toSet();
         _monitorStatus = _monitorStopRequested
-            ? 'Monitoring stopped'
-            : 'Monitoring complete';
-        _lastActionStatus = 'Monitoring: $_monitorStatus';
+            ? 'Scan stopped'
+            : isPartial
+            ? 'Rescanned ${report.pcs.length} PC(s)'
+            : 'Scan complete';
+        _lastActionStatus = 'Scan: $_monitorStatus';
       });
     } on Object catch (error) {
       if (!mounted) return;
       setState(() {
         _monitoringOrchestrator = null;
         _isMonitoring = false;
-        _monitorStatus = 'Could not start monitoring';
-        _lastActionStatus = 'Monitoring: $_monitorStatus';
+        _monitorStatus = 'Could not start the scan';
+        _lastActionStatus = 'Scan: $_monitorStatus';
       });
       _showErrorMessage('$error');
     }
+  }
+
+  void _setPinnedModules(PinnedModuleVersions pins) {
+    final current = _pinnedModules;
+    if (current != null &&
+        current.audioDeviceCmdlets == pins.audioDeviceCmdlets &&
+        current.displayConfig == pins.displayConfig) {
+      return;
+    }
+    _pinnedModules = pins;
+    // Filter matches depend on the pins.
+    _monitoringFilterCache = Expando();
   }
 
   void _stopMonitoring() {
@@ -3559,11 +3852,11 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _monitoringOrchestrator!.cancel();
       setState(() {
         _monitorStopRequested = true;
-        _monitorStatus = 'Stopping monitoring…';
-        _lastActionStatus = 'Monitoring: $_monitorStatus';
+        _monitorStatus = 'Stopping scan…';
+        _lastActionStatus = 'Scan: $_monitorStatus';
       });
     } else {
-      _showErrorMessage('The monitoring process could not be stopped.');
+      _showErrorMessage('The scan could not be stopped.');
     }
   }
 
@@ -3625,9 +3918,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _showErrorMessage('utility_scripts\\uninstall.ps1 was not found.');
       return;
     }
-    if (workers == null || workers < 1) {
+    if (workers == null || workers < 1 || workers > maxWorkerLimit) {
       _showActionNeededMessage(
-        'Maximum workers must be a whole number of at least 1.',
+        'Maximum workers must be a whole number from 1 to $maxWorkerLimit.',
       );
       return;
     }
@@ -3659,6 +3952,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _lastActionStatus = 'Uninstall: $_uninstallStatus';
       _detailedLogPath = null;
     });
+    _log.clear();
+    _log.publish();
     final orchestrator = NativeOrchestrator(
       projectRoot: root,
       historyRoot: _deploymentHistoryRoot,
@@ -3761,19 +4056,42 @@ class _DeploymentPageState extends State<DeploymentPage> {
     bool updateProgress = true,
   }) {
     if (!mounted) return;
-    setState(() {
-      _output = _output.isEmpty ? line : '$_output\n$line';
-    });
+    _log.add(line);
     if (updateProgress) _updateProgressFromLog(line);
     onProgress?.call(line);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_outputScrollController.hasClients) {
-        _outputScrollController.jumpTo(
-          _outputScrollController.position.maxScrollExtent,
-        );
-      }
-    });
+    _scheduleUiFlush();
   }
+
+  /// Coalesces log and progress changes into one rebuild per interval. A
+  /// large run emits thousands of lines; rebuilding the page for each one
+  /// made the app sluggish.
+  /// Updates the operation status live region for per-target progress at
+  /// most once a second, so a screen reader isn't flooded during a large
+  /// backup or restore. Start and finish messages set it directly.
+  void _announceProgress(String status) {
+    final now = DateTime.now();
+    if (now.difference(_lastProgressAnnouncement) <
+        const Duration(seconds: 1)) {
+      return;
+    }
+    _lastProgressAnnouncement = now;
+    _lastActionStatus = status;
+  }
+
+  void _scheduleUiFlush() {
+    if (_uiFlushTimer != null) return;
+    _uiFlushTimer = Timer(_uiFlushInterval, _flushUiNow);
+  }
+
+  void _flushUiNow() {
+    _uiFlushTimer?.cancel();
+    _uiFlushTimer = null;
+    if (!mounted) return;
+    setState(() {});
+    _log.publish();
+  }
+
+  static const Duration _uiFlushInterval = Duration(milliseconds: 200);
 
   PcProgress _progressForResult(PcDeploymentResult result) {
     if (result.issues.any(
@@ -3792,24 +4110,35 @@ class _DeploymentPageState extends State<DeploymentPage> {
   }
 
   void _appendReportScriptStatuses(DeploymentReport report) {
-    setState(() {
-      _scriptResultsByPc = {
-        ..._scriptResultsByPc,
-        for (final pcResult in report.pcs) pcResult.pc: pcResult.scripts,
-      };
-    });
-    for (final pcResult in report.pcs) {
-      for (final script in pcResult.scripts) {
-        final scriptName = script.name.split(RegExp(r'[\\/]')).last;
-        final severity = script.severity.toUpperCase();
-        final detail = script.messages.isEmpty
-            ? ''
-            : ' — ${script.messages.join(' | ')}';
-        _appendOutput(
-          '$severity ${pcResult.pc}: Script status: $scriptName ($severity)$detail',
-        );
-      }
-    }
+    _scriptResultsByPc = {
+      ..._scriptResultsByPc,
+      for (final pcResult in report.pcs) pcResult.pc: pcResult.scripts,
+    };
+    // One batch for the whole report rather than one append per script.
+    _log.addAll([
+      for (final pcResult in report.pcs)
+        ..._scriptStatusLines(pcResult.pc, pcResult.scripts),
+    ]);
+    _flushUiNow();
+  }
+
+  static final RegExp _pathSeparatorPattern = RegExp(r'[\\/]');
+
+  List<String> _scriptStatusLines(
+    String pc,
+    List<ScriptDeploymentResult> scripts,
+  ) {
+    return [
+      for (final script in scripts)
+        () {
+          final scriptName = script.name.split(_pathSeparatorPattern).last;
+          final severity = script.severity.toUpperCase();
+          final detail = script.messages.isEmpty
+              ? ''
+              : ' — ${script.messages.join(' | ')}';
+          return '$severity $pc: Script status: $scriptName ($severity)$detail';
+        }(),
+    ];
   }
 
   void _stopDeployment() {
@@ -4064,7 +4393,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                   ),
                   if (textScale <= 1.5)
                     Text(
-                      'Deploy, monitor, and verify CTS endpoints',
+                      'Deploy, scan, and verify CTS endpoints',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -4203,6 +4532,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     required IconData icon,
     required String title,
     String? description,
+    Widget? trailing,
   }) {
     final colors = Theme.of(context).colorScheme;
     return Row(
@@ -4245,19 +4575,14 @@ class _DeploymentPageState extends State<DeploymentPage> {
             ],
           ),
         ),
+        ?trailing,
       ],
     );
   }
 
   Widget _buildMonitoringResultsSection() {
-    final filteredResults = _monitorResults
-        .where((result) => _matchesMonitoringFilter(result, _monitorFilter))
-        .where((result) => _matchesPcSearch(result.pc, _monitoringSearch))
-        .where(
-          (result) =>
-              matchesMonitoringDeviceSearch(result, _monitoringDeviceSearch),
-        )
-        .toList();
+    final view = _monitoringView();
+    final filteredResults = view.filteredResults;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(20),
@@ -4266,14 +4591,25 @@ class _DeploymentPageState extends State<DeploymentPage> {
           children: [
             _buildSectionHeading(
               icon: Icons.monitor_heart_outlined,
-              title: 'Monitoring results',
-              description: 'Read-only checks for CTS files, shortcuts, BGInfo, and installed PowerShell modules.',
+              title: 'Scan results',
+              description: 'Read-only scan of CTS files, shortcuts, BGInfo, and installed PowerShell modules.',
+              trailing: _monitorResults.isEmpty
+                  ? null
+                  : _buildCollapseToggle(
+                      key: const Key('monitoringResultsToggle'),
+                      title: 'Scan results',
+                      expanded: _monitoringResultsExpanded,
+                      onToggle: () => setState(
+                        () => _monitoringResultsExpanded =
+                            !_monitoringResultsExpanded,
+                      ),
+                    ),
             ),
             const SizedBox(height: 12),
             Semantics(
               container: true,
               liveRegion: true,
-              label: 'Monitoring status: $_monitorStatus',
+              label: 'Scan status: $_monitorStatus',
               child: ExcludeSemantics(
                 child: Text(
                   _monitorStatus,
@@ -4283,7 +4619,13 @@ class _DeploymentPageState extends State<DeploymentPage> {
                 ),
               ),
             ),
-            if (_monitorResults.isNotEmpty) ...[
+            if (_monitorResults.isNotEmpty && !_monitoringResultsExpanded) ...[
+              const SizedBox(height: 8),
+              Text(
+                _monitoringSummaryText(view),
+                key: const Key('monitoringResultsSummary'),
+              ),
+            ] else if (_monitorResults.isNotEmpty) ...[
               const SizedBox(height: 16),
               const Divider(),
               const SizedBox(height: 8),
@@ -4294,7 +4636,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                     child: _buildPcSearchField(
                       key: const Key('monitoringPcSearchField'),
                       controller: _monitoringSearchController,
-                      label: 'Find a monitored PC',
+                      label: 'Find a scanned PC',
                       choices: _monitorResults.map((result) => result.pc),
                       onChanged: (value) =>
                           setState(() => _monitoringSearch = value),
@@ -4309,9 +4651,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                       hintText: 'Search audio or display devices',
                       helperText: 'Use multiple words to find PCs containing multiple devices.',
                       clearTooltip: 'Clear device search',
-                      choices: _monitorResults
-                          .expand(monitoringDeviceNames)
-                          .toSet(),
+                      choices: view.deviceNames,
                       onChanged: (value) =>
                           setState(() => _monitoringDeviceSearch = value),
                     ),
@@ -4326,7 +4666,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                     initialValue: _monitorFilter,
                     isExpanded: true,
                     decoration: const InputDecoration(
-                      labelText: 'Monitoring report',
+                      labelText: 'Scan report',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
@@ -4371,14 +4711,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                       ),
                       FilledButton.tonalIcon(
                         key: const Key('restoreMissingConfigsButton'),
-                        onPressed:
-                            _controlsLocked ||
-                                !_monitorResults.any(
-                                  (result) =>
-                                      missingConfigurationFilesForRestore(
-                                        result,
-                                      ).isNotEmpty,
-                                )
+                        onPressed: _controlsLocked || !view.anyRestorable
                             ? null
                             : _restoreAllMissingFromBackups,
                         icon: const Icon(
@@ -4398,6 +4731,18 @@ class _DeploymentPageState extends State<DeploymentPage> {
                               ),
                         icon: const Icon(Icons.restart_alt_rounded, size: 20),
                         label: const Text('Redeploy selected'),
+                      ),
+                      FilledButton.tonalIcon(
+                        key: const Key('remonitorMonitoringReportButton'),
+                        onPressed: _controlsLocked || filteredResults.isEmpty
+                            ? null
+                            : () => _startMonitoring(
+                                targetsOverride: filteredResults
+                                    .map((result) => result.pc)
+                                    .toList(),
+                              ),
+                        icon: const Icon(Icons.manage_search_rounded, size: 20),
+                        label: const Text('Rescan selected'),
                       ),
                     ],
                   );
@@ -4437,22 +4782,11 @@ class _DeploymentPageState extends State<DeploymentPage> {
                     ),
                   ),
                 ),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  const spacing = 10.0;
-                  final itemWidth = (constraints.maxWidth - (spacing * 3)) / 4;
-                  return Wrap(
-                    spacing: spacing,
-                    runSpacing: spacing,
-                    children: [
-                      for (final result in filteredResults)
-                        SizedBox(
-                          width: itemWidth,
-                          child: _buildMonitoringResultTile(result),
-                        ),
-                    ],
-                  );
-                },
+              _buildLazyTileGrid(
+                key: const Key('monitoringResultsGrid'),
+                itemCount: filteredResults.length,
+                itemBuilder: (context, index) =>
+                    _buildMonitoringResultTile(filteredResults[index]),
               ),
             ] else if (!_isMonitoring) ...[
               const SizedBox(height: 16),
@@ -4463,7 +4797,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: const Text(
-                  'Select the targets above, then choose Monitor to inspect them.',
+                  'Select the targets above, then choose Scan to inspect them.',
                 ),
               ),
             ],
@@ -4553,17 +4887,35 @@ class _DeploymentPageState extends State<DeploymentPage> {
       MonitoringFilter.missingAudioDeviceCmdlets =>
         'Missing AudioDeviceCmdlets',
       MonitoringFilter.missingDisplayConfig => 'Missing DisplayConfig',
+      MonitoringFilter.audioDeviceCmdletsNotPinned =>
+        'AudioDeviceCmdlets Not Pinned Version '
+            '(${_pinnedModules?.audioDeviceCmdlets ?? 'pin unknown'})',
+      MonitoringFilter.displayConfigNotPinned =>
+        'DisplayConfig Not Pinned Version '
+            '(${_pinnedModules?.displayConfig ?? 'pin unknown'})',
     };
   }
 
   String _monitoringFilterLabelWithCount(MonitoringFilter filter) {
-    final count = _monitorResults
-        .where((result) => _matchesMonitoringFilter(result, filter))
-        .length;
-    return '${_monitoringFilterLabel(filter)} ($count)';
+    return '${_monitoringFilterLabel(filter)} '
+        '(${_monitoringView().filterCounts[filter] ?? 0})';
   }
 
   bool _matchesMonitoringFilter(
+    MonitoringPcResult result,
+    MonitoringFilter filter,
+  ) => _monitoringFiltersFor(result).contains(filter);
+
+  /// Every filter [result] matches. Cached per result: the page asks for
+  /// this many times per rebuild (counts, the list and each tile).
+  Set<MonitoringFilter> _monitoringFiltersFor(MonitoringPcResult result) {
+    return _monitoringFilterCache[result] ??= {
+      for (final filter in MonitoringFilter.values)
+        if (_computeMonitoringFilterMatch(result, filter)) filter,
+    };
+  }
+
+  bool _computeMonitoringFilterMatch(
     MonitoringPcResult result,
     MonitoringFilter filter,
   ) {
@@ -4655,7 +5007,60 @@ class _DeploymentPageState extends State<DeploymentPage> {
         audioModuleStatus == MonitoringComponentStatus.missing,
       MonitoringFilter.missingDisplayConfig =>
         displayModuleStatus == MonitoringComponentStatus.missing,
+      MonitoringFilter.audioDeviceCmdletsNotPinned =>
+        audioModuleStatus == MonitoringComponentStatus.present &&
+            _pinnedModules?.audioDeviceCmdlets != null &&
+            !isAtPinnedVersion(
+              result.audioDeviceCmdletsVersions,
+              _pinnedModules!.audioDeviceCmdlets!,
+            ),
+      MonitoringFilter.displayConfigNotPinned =>
+        displayModuleStatus == MonitoringComponentStatus.present &&
+            _pinnedModules?.displayConfig != null &&
+            !isAtPinnedVersion(
+              result.displayConfigVersions,
+              _pinnedModules!.displayConfig!,
+            ),
     };
+  }
+
+  /// Filtered results, per-filter counts and search suggestions for the
+  /// monitoring section, recomputed only when their inputs change rather
+  /// than on every rebuild (a large run rebuilds the page often).
+  _MonitoringView _monitoringView() {
+    final key = (
+      _monitorResults,
+      _monitorFilter,
+      _monitoringSearch,
+      _monitoringDeviceSearch,
+      _pinnedModules,
+    );
+    final cached = _monitoringViewCache;
+    if (cached != null && cached.matches(key)) return cached;
+    final counts = <MonitoringFilter, int>{};
+    for (final result in _monitorResults) {
+      for (final filter in _monitoringFiltersFor(result)) {
+        counts[filter] = (counts[filter] ?? 0) + 1;
+      }
+    }
+    final view = _MonitoringView(
+      key: key,
+      filteredResults: _monitorResults
+          .where((result) => _matchesMonitoringFilter(result, _monitorFilter))
+          .where((result) => _matchesPcSearch(result.pc, _monitoringSearch))
+          .where(
+            (result) =>
+                matchesMonitoringDeviceSearch(result, _monitoringDeviceSearch),
+          )
+          .toList(),
+      filterCounts: counts,
+      deviceNames: _monitorResults.expand(monitoringDeviceNames).toSet(),
+      anyRestorable: _monitorResults.any(
+        (result) => missingConfigurationFilesForRestore(result).isNotEmpty,
+      ),
+    );
+    _monitoringViewCache = view;
+    return view;
   }
 
   MonitoringComponentStatus _monitoringComponentStatus(
@@ -4688,7 +5093,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     final format = await showDialog<MonitoringExportFormat>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Export monitoring report'),
+        title: const Text('Export scan report'),
         content: const Text('Choose a file type for the exported report.'),
         actions: [
           TextButton(
@@ -4731,7 +5136,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
         '${now.minute.toString().padLeft(2, '0')}';
     try {
       final location = await getSaveLocation(
-        suggestedName: 'monitoring-report-$stamp.$extension',
+        suggestedName: 'scan-report-$stamp.$extension',
         acceptedTypeGroups: [
           XTypeGroup(
             label: format == MonitoringExportFormat.csv
@@ -4770,7 +5175,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _showSuccessMessage('${extension.toUpperCase()} report saved to $path');
     } on Object catch (error) {
       if (!mounted) return;
-      _showErrorMessage('Could not export the monitoring report: $error');
+      _showErrorMessage('Could not export the scan report: $error');
     } finally {
       if (mounted) setState(() => _isExportingMonitoringReport = false);
     }
@@ -4824,7 +5229,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
       connectivity: {
         'Online': _yesNo(result.online),
         'WinRM available': _yesNo(result.winRm),
-        'Monitoring error': result.error,
+        'Scan error': result.error,
       },
       deployment: {
         'CTS deployment': check(result.ctsDeployed, true),
@@ -4979,7 +5384,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
 
     return Semantics(
       button: true,
-      label: '${result.pc}. Monitoring status: $overallLabel. Open details.',
+      label: '${result.pc}. Scan status: $overallLabel. Open details.',
       child: ExcludeSemantics(
         child: Card(
           key: Key('monitorResult-${result.pc}'),
@@ -5104,7 +5509,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                     currentResult,
                     operationRunning: operationRunning,
                     operationStatus: operationStatus,
-                    onMonitor: () => runOperation('Monitor', () async {}),
+                    onMonitor: () => runOperation('Scan', () async {}),
                     onUninstall: () => runOperation(
                       'Uninstall',
                       () => _confirmUninstall(targetsOverride: [result.pc]),
@@ -5166,7 +5571,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
       ).monitor([pc]),
     );
     if (report.pcs.isEmpty) {
-      throw StateError('Monitoring returned no result for $pc.');
+      throw StateError('The scan returned no result for $pc.');
     }
     final refreshed = report.pcs.firstWhere(
       (candidate) => candidate.pc.toLowerCase() == pc.toLowerCase(),
@@ -5174,17 +5579,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     );
     if (mounted) {
       setState(() {
-        final replaced = _monitorResults.any(
-          (candidate) => candidate.pc.toLowerCase() == pc.toLowerCase(),
-        );
-        _monitorResults = [
-          for (final candidate in _monitorResults)
-            if (candidate.pc.toLowerCase() == pc.toLowerCase())
-              refreshed
-            else
-              candidate,
-          if (!replaced) refreshed,
-        ];
+        _monitorResults = mergeMonitoringResults(_monitorResults, [refreshed]);
       });
     }
     return refreshed;
@@ -5302,7 +5697,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
               key: const Key('monitoringDetailMonitorButton'),
               onPressed: buttonAction,
               icon: const Icon(Icons.refresh, size: 19),
-              label: const Text('Monitor'),
+              label: const Text('Scan'),
             ),
             OutlinedButton.icon(
               key: const Key('monitoringDetailUninstallButton'),
@@ -5403,11 +5798,13 @@ class _DeploymentPageState extends State<DeploymentPage> {
               'AudioDeviceCmdlets',
               audioModuleStatus,
               result.audioDeviceCmdletsVersions,
+              pin: _pinnedModules?.audioDeviceCmdlets,
             ),
             _buildMonitorVersions(
               'DisplayConfig',
               displayModuleStatus,
               result.displayConfigVersions,
+              pin: _pinnedModules?.displayConfig,
             ),
           ],
         ),
@@ -5502,7 +5899,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     }
     final fallbackError = refreshed.error.isNotEmpty
         ? refreshed.error
-        : 'The target reported a saved profile, but monitoring returned no display details. Run Monitor again with the current utility scripts.';
+        : 'The target reported a saved profile, but the scan returned no display details. Run Scan again with the current utility scripts.';
     return DisplayConfigurationLoadResult(
       configuration: refreshed.displayConfiguration,
       error: refreshed.displayConfigurationError.isNotEmpty
@@ -5578,9 +5975,18 @@ class _DeploymentPageState extends State<DeploymentPage> {
   Widget _buildMonitorVersions(
     String module,
     MonitoringComponentStatus status,
-    List<String> versions,
-  ) {
-    final color = _monitoringStatusColor(status);
+    List<String> versions, {
+    String? pin,
+  }) {
+    // Installed but not exactly the pinned version: shown as a warning with
+    // its own icon and text, not by color alone.
+    final notPinned =
+        status == MonitoringComponentStatus.present &&
+        pin != null &&
+        !isAtPinnedVersion(versions, pin);
+    final color = notPinned
+        ? _severityColor('warning')
+        : _monitoringStatusColor(status);
     return Container(
       width: 285,
       padding: const EdgeInsets.all(10),
@@ -5591,7 +5997,12 @@ class _DeploymentPageState extends State<DeploymentPage> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(_monitoringStatusIcon(status), color: color),
+          Icon(
+            notPinned
+                ? Icons.warning_amber_rounded
+                : _monitoringStatusIcon(status),
+            color: color,
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: Column(
@@ -5606,6 +6017,12 @@ class _DeploymentPageState extends State<DeploymentPage> {
                       ? versions.join(', ')
                       : _monitoringStatusLabel(status),
                 ),
+                if (notPinned)
+                  Text(
+                    'Not pinned version: expected $pin only',
+                    key: Key('notPinnedVersion-$module'),
+                    style: TextStyle(color: color, fontWeight: FontWeight.w600),
+                  ),
               ],
             ),
           ),
@@ -5935,6 +6352,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
               onChanged: (_) => _scheduleSettingsSave(),
               decoration: const InputDecoration(
                 labelText: 'Maximum concurrent targets',
+                helperText:
+                    'From 1 to $maxWorkerLimit. Each target runs its own PowerShell process.',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -6349,129 +6768,253 @@ class _DeploymentPageState extends State<DeploymentPage> {
               child: Center(child: Text('No deployed PCs match this search.')),
             ),
           ),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            const spacing = 10.0;
-            final itemWidth = (constraints.maxWidth - (spacing * 3)) / 4;
-            return Wrap(
-              spacing: spacing,
-              runSpacing: spacing,
-              children: [
-                for (final pc in visibleTargets)
-                  SizedBox(
-                    width: itemWidth,
-                    child: Builder(
-                      builder: (context) {
-                        final pcProgress = _pcProgress[pc] ?? PcProgress.queued;
-                        final pcColor = _pcProgressColor(pcProgress);
-                        return Container(
-                          key: Key('pcProgress-$pc'),
-                          constraints: const BoxConstraints(minHeight: 80),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            color: pcColor.withValues(alpha: 0.12),
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: pcColor),
-                          ),
-                          child: Row(
-                            children: [
-                              if (pcProgress == PcProgress.running)
-                                SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2.5,
-                                    color: pcColor,
-                                    semanticsLabel: '$pc deployment is running',
-                                  ),
-                                )
-                              else
-                                Icon(
-                                  _pcProgressIcon(pcProgress),
-                                  color: pcColor,
-                                  size: 20,
-                                ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Semantics(
-                                  label:
-                                      '$pc. Deployment status: ${_pcProgressLabel(pcProgress)}.',
-                                  excludeSemantics: true,
-                                  child: Tooltip(
-                                    message: pc,
-                                    child: Column(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          truncateComputerName(pc),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.clip,
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                        if (pcProgress != PcProgress.running)
-                                          Text(
-                                            _pcProgressLabel(pcProgress),
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .labelMedium
-                                                ?.copyWith(color: pcColor),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              if (_finishedTargets.contains(pc) &&
-                                  !_controlsLocked) ...[
-                                IconButton(
-                                  key: Key('viewLogButton-$pc'),
-                                  tooltip: 'View log for $pc',
-                                  constraints: const BoxConstraints.tightFor(
-                                    width: 40,
-                                    height: 40,
-                                  ),
-                                  padding: EdgeInsets.zero,
-                                  onPressed: () =>
-                                      _showDetailedLogModal(initialPc: pc),
-                                  icon: const Icon(
-                                    Icons.article_outlined,
-                                    size: 19,
-                                  ),
-                                ),
-                                IconButton(
-                                  key: Key('retryPcButton-$pc'),
-                                  tooltip: 'Retry $pc',
-                                  constraints: const BoxConstraints.tightFor(
-                                    width: 40,
-                                    height: 40,
-                                  ),
-                                  padding: EdgeInsets.zero,
-                                  onPressed: () => _startPostDeploymentRetry(
-                                    target: pc,
-                                    refreshDeploymentArea: true,
-                                  ),
-                                  icon: const Icon(Icons.refresh, size: 19),
-                                ),
-                              ],
-                            ],
-                          ),
-                        );
-                      },
-                    ),
+        _buildLazyTileGrid(
+          key: const Key('deploymentProgressGrid'),
+          itemCount: visibleTargets.length,
+          itemBuilder: (context, index) {
+            final pc = visibleTargets[index];
+            return Builder(
+              builder: (context) {
+                final pcProgress = _pcProgress[pc] ?? PcProgress.queued;
+                final pcColor = _pcProgressColor(pcProgress);
+                return Container(
+                  key: Key('pcProgress-$pc'),
+                  constraints: const BoxConstraints(minHeight: 80),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
                   ),
-              ],
+                  decoration: BoxDecoration(
+                    color: pcColor.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: pcColor),
+                  ),
+                  child: Row(
+                    children: [
+                      if (pcProgress == PcProgress.running)
+                        SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.5,
+                            color: pcColor,
+                            semanticsLabel: '$pc deployment is running',
+                          ),
+                        )
+                      else
+                        Icon(
+                          _pcProgressIcon(pcProgress),
+                          color: pcColor,
+                          size: 20,
+                        ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Semantics(
+                          label:
+                              '$pc. Deployment status: ${_pcProgressLabel(pcProgress)}.',
+                          excludeSemantics: true,
+                          child: Tooltip(
+                            message: pc,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  truncateComputerName(pc),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.clip,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                if (pcProgress != PcProgress.running)
+                                  Text(
+                                    _pcProgressLabel(pcProgress),
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelMedium
+                                        ?.copyWith(color: pcColor),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (_finishedTargets.contains(pc) &&
+                          !_controlsLocked) ...[
+                        IconButton(
+                          key: Key('viewLogButton-$pc'),
+                          tooltip: 'View log for $pc',
+                          constraints: const BoxConstraints.tightFor(
+                            width: 40,
+                            height: 40,
+                          ),
+                          padding: EdgeInsets.zero,
+                          onPressed: () => _showDetailedLogModal(initialPc: pc),
+                          icon: const Icon(Icons.article_outlined, size: 19),
+                        ),
+                        IconButton(
+                          key: Key('retryPcButton-$pc'),
+                          tooltip: 'Retry $pc',
+                          constraints: const BoxConstraints.tightFor(
+                            width: 40,
+                            height: 40,
+                          ),
+                          padding: EdgeInsets.zero,
+                          onPressed: () => _startPostDeploymentRetry(
+                            target: pc,
+                            refreshDeploymentArea: true,
+                          ),
+                          icon: const Icon(Icons.refresh, size: 19),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              },
             );
           },
         ),
       ],
+    );
+  }
+
+  /// A section title with a show/hide button. The button reports its state
+  /// to assistive technology and keeps a 48 px target.
+  Widget _buildCollapsibleHeading({
+    required Key toggleKey,
+    required String title,
+    required bool expanded,
+    required VoidCallback onToggle,
+    TextStyle? style,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: Semantics(
+            header: true,
+            child: Text(
+              title,
+              style: style ?? Theme.of(context).textTheme.titleMedium,
+            ),
+          ),
+        ),
+        _buildCollapseToggle(
+          key: toggleKey,
+          title: title,
+          expanded: expanded,
+          onToggle: onToggle,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCollapseToggle({
+    required Key key,
+    required String title,
+    required bool expanded,
+    required VoidCallback onToggle,
+  }) {
+    return Semantics(
+      expanded: expanded,
+      child: IconButton(
+        key: key,
+        tooltip: expanded ? 'Hide $title' : 'Show $title',
+        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+        onPressed: onToggle,
+        icon: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+      ),
+    );
+  }
+
+  String _monitoringSummaryText(_MonitoringView view) {
+    final counts = view.filterCounts;
+    return [
+      '${_monitorResults.length} PC(s)',
+      '${counts[MonitoringFilter.healthy] ?? 0} healthy',
+      '${counts[MonitoringFilter.failedChecks] ?? 0} with failed checks',
+      '${counts[MonitoringFilter.offline] ?? 0} offline',
+    ].join(' · ');
+  }
+
+  String _deploymentSummaryText() {
+    if (_knownTargets.isEmpty) return 'No deployment results yet.';
+    final counts = <PcProgress, int>{};
+    for (final pc in _knownTargets) {
+      final progress = _pcProgress[pc] ?? PcProgress.queued;
+      counts[progress] = (counts[progress] ?? 0) + 1;
+    }
+    final parts = [
+      '${_knownTargets.length} PC(s)',
+      for (final progress in PcProgress.values)
+        if ((counts[progress] ?? 0) > 0)
+          '${counts[progress]} ${_pcProgressLabel(progress).toLowerCase()}',
+    ];
+    return parts.join(' · ');
+  }
+
+  static const int _tileGridColumns = 4;
+  static const int _inlineTileGridRows = 8;
+  static const double _tileGridSpacing = 10;
+
+  /// Lays tiles out four to a row. Short lists render inline; long lists
+  /// (hundreds of PCs) render in a scrollable panel that builds only the
+  /// visible rows, so a large run doesn't build every tile on every update.
+  Widget _buildLazyTileGrid({
+    required Key key,
+    required int itemCount,
+    required IndexedWidgetBuilder itemBuilder,
+  }) {
+    final rowCount = (itemCount + _tileGridColumns - 1) ~/ _tileGridColumns;
+    Widget buildRow(BuildContext context, int row) {
+      final start = row * _tileGridColumns;
+      return Padding(
+        padding: EdgeInsets.only(
+          bottom: row == rowCount - 1 ? 0 : _tileGridSpacing,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (var column = 0; column < _tileGridColumns; column++) ...[
+              if (column > 0) const SizedBox(width: _tileGridSpacing),
+              Expanded(
+                child: start + column < itemCount
+                    ? itemBuilder(context, start + column)
+                    : const SizedBox.shrink(),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    if (rowCount <= _inlineTileGridRows) {
+      return Column(
+        key: key,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var row = 0; row < rowCount; row++) buildRow(context, row),
+        ],
+      );
+    }
+    final scale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 2.0);
+    final controller = _tileGridScrollControllers.putIfAbsent(
+      key,
+      ScrollController.new,
+    );
+    return SizedBox(
+      key: key,
+      height: 560 * scale,
+      child: Scrollbar(
+        controller: controller,
+        thumbVisibility: true,
+        child: ListView.builder(
+          controller: controller,
+          padding: const EdgeInsets.only(right: 14),
+          itemCount: rowCount,
+          itemBuilder: buildRow,
+        ),
+      ),
     );
   }
 
@@ -6532,13 +7075,13 @@ class _DeploymentPageState extends State<DeploymentPage> {
                 value: monitoringProgress,
                 minHeight: 8,
                 borderRadius: BorderRadius.circular(999),
-                semanticsLabel: 'Monitoring progress',
+                semanticsLabel: 'Scan progress',
                 semanticsValue:
-                    '${_monitorCompletedTargets.length} of ${_monitorTargets.length} targets inspected',
+                    '${_monitorCompletedTargets.length} of ${_monitorTargets.length} targets scanned',
               ),
               const SizedBox(height: 8),
               Text(
-                '${_monitorCompletedTargets.length} of ${_monitorTargets.length} targets inspected',
+                '${_monitorCompletedTargets.length} of ${_monitorTargets.length} targets scanned',
                 key: const Key('monitoringProgressText'),
               ),
             ],
@@ -6549,18 +7092,28 @@ class _DeploymentPageState extends State<DeploymentPage> {
             const SizedBox(height: 16),
             const Divider(),
             const SizedBox(height: 12),
-            Text(
-              'Deployment progress',
-              style: Theme.of(context).textTheme.titleMedium,
+            _buildCollapsibleHeading(
+              toggleKey: const Key('deploymentResultsToggle'),
+              title: 'Deployment progress',
+              expanded: _deploymentResultsExpanded,
+              onToggle: () => setState(
+                () => _deploymentResultsExpanded = !_deploymentResultsExpanded,
+              ),
             ),
             const SizedBox(height: 8),
-            _buildProgressIndicators(),
+            if (_deploymentResultsExpanded)
+              _buildProgressIndicators()
+            else
+              Text(
+                _deploymentSummaryText(),
+                key: const Key('deploymentResultsSummary'),
+              ),
             const SizedBox(height: 12),
             Align(
               alignment: Alignment.centerRight,
               child: OutlinedButton.icon(
                 key: const Key('openDetailedLogButton'),
-                onPressed: _output.isEmpty && _detailedLogPath == null
+                onPressed: _log.isEmpty && _detailedLogPath == null
                     ? null
                     : _showDetailedLogModal,
                 icon: const Icon(Icons.article_outlined),
@@ -6652,7 +7205,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
         key: const Key('stopMonitoringButton'),
         onPressed: _stopMonitoring,
         icon: const Icon(Icons.stop),
-        label: const Text('Stop monitoring'),
+        label: const Text('Stop scan'),
       );
     }
     if (_isUninstalling) {
@@ -6695,7 +7248,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
             key: const Key('startMonitoringButton'),
             onPressed: _startMonitoring,
             icon: const Icon(Icons.monitor_heart_rounded, size: 20),
-            label: const Text('Monitor'),
+            label: const Text('Scan'),
           ),
           OutlinedButton.icon(
             key: const Key('uninstallButton'),

@@ -94,7 +94,7 @@ String _csvCell(String value) {
 Future<Uint8List> buildMonitoringPdf(MonitoringExportReport report) async {
   final theme = await _loadPdfTheme();
   final document = pw.Document(
-    title: 'Monitoring Scan Report',
+    title: 'Scan Report',
     author: 'Windows Audio and Display Baseline Enforcer',
     subject: report.scope,
   );
@@ -118,7 +118,7 @@ Future<Uint8List> buildMonitoringPdf(MonitoringExportReport report) async {
                 ),
               ),
               child: pw.Text(
-                'Monitoring Scan Report',
+                'Scan Report',
                 style: const pw.TextStyle(
                   color: PdfColors.grey700,
                   fontSize: 9,
@@ -134,7 +134,7 @@ Future<Uint8List> buildMonitoringPdf(MonitoringExportReport report) async {
       ),
       build: (context) => [
         pw.Text(
-          'Monitoring Scan Report',
+          'Scan Report',
           style: pw.TextStyle(
             color: PdfColors.blueGrey900,
             fontSize: 24,
@@ -162,7 +162,7 @@ Future<Uint8List> buildMonitoringPdf(MonitoringExportReport report) async {
         ),
         pw.SizedBox(height: 18),
         if (report.entries.isEmpty)
-          pw.Text('No monitoring results were included in this report.'),
+          pw.Text('No scan results were included in this report.'),
         for (final entry in report.entries) ...[
           _entryHeading(entry),
           _timestampTable(entry),
