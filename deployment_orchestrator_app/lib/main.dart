@@ -4393,7 +4393,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
                   ),
                   if (textScale <= 1.5)
                     Text(
-                      'Deploy, scan, and verify CTS endpoints',
+                      'Deploy, scan, and verify managed endpoints',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -4592,7 +4592,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
             _buildSectionHeading(
               icon: Icons.monitor_heart_outlined,
               title: 'Scan results',
-              description: 'Read-only scan of CTS files, shortcuts, BGInfo, and installed PowerShell modules.',
+              description: 'Read-only scan of WADBE files, shortcuts, BGInfo, and installed PowerShell modules.',
               trailing: _monitorResults.isEmpty
                   ? null
                   : _buildCollapseToggle(
