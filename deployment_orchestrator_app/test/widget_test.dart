@@ -31,6 +31,58 @@ class MemorySettingsStore implements SettingsStore {
   }
 }
 
+/// Answers QueryActiveDirectory.ps1 and QueryEntraId.ps1 with canned JSON.
+class FakeDirectoryExecutor implements CommandExecutor {
+  FakeDirectoryExecutor({Map<String, Object>? computers})
+    : computers =
+          computers ??
+          {
+            'ok': true,
+            'computers': ['RM101-01', 'RM101-02'],
+            'disabledSkipped': 1,
+          };
+
+  final Map<String, Object> computers;
+  final List<List<String>> calls = [];
+
+  @override
+  bool get isCancelled => false;
+
+  @override
+  void cancel() {}
+
+  @override
+  Future<CommandResult> run(
+    String executable,
+    List<String> arguments, {
+    required String workingDirectory,
+    Duration? timeout,
+  }) async {
+    calls.add(arguments);
+    final mode = arguments[arguments.indexOf('-Mode') + 1];
+    final Object json = switch (mode) {
+      'ListOus' => {
+        'ok': true,
+        'domain': 'example.edu',
+        'base': arguments.contains('-SearchBase')
+            ? arguments[arguments.indexOf('-SearchBase') + 1]
+            : 'DC=example,DC=edu',
+        'children': [
+          {'dn': 'OU=Rooms,DC=example,DC=edu', 'name': 'Rooms', 'kind': 'ou'},
+        ],
+      },
+      'ListGroups' => {
+        'ok': true,
+        'groups': [
+          {'id': 'g1', 'name': 'Kiosks'},
+        ],
+      },
+      _ => computers,
+    };
+    return CommandResult(exitCode: 0, stdout: jsonEncode(json));
+  }
+}
+
 DeploymentOrchestratorApp testApp({
   DirectoryPicker? directoryPicker,
   TargetFilePicker? targetFilePicker,
@@ -42,8 +94,10 @@ DeploymentOrchestratorApp testApp({
   WallpaperRendererFactory? wallpaperRendererFactory,
   SettingsStore? settingsStore,
   LogCleaner? logCleaner,
+  CommandExecutor? directoryExecutor,
 }) {
   return DeploymentOrchestratorApp(
+    directoryExecutor: directoryExecutor,
     directoryPicker: directoryPicker,
     targetFilePicker: targetFilePicker,
     targetFileLoader: targetFileLoader ?? (_) async => 'PC-DEFAULT\n',
@@ -1148,6 +1202,206 @@ void main() {
     expect(targetField, findsOneWidget);
     await tester.enterText(targetField, 'PC-001\nPC-002');
     expect(find.text('PC-001\nPC-002'), findsOneWidget);
+  });
+
+  testWidgets('previews an AD OU and copies it to the targets file', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final store = MemorySettingsStore({
+      'target_source': 'activeDirectory',
+      'ad_target_query': {
+        'search_base': 'OU=Rooms,DC=example,DC=edu',
+        'include_sub_ous': true,
+        'skip_disabled': true,
+        'name_filter': '',
+      },
+    });
+    final executor = FakeDirectoryExecutor();
+
+    await tester.pumpWidget(
+      testApp(settingsStore: store, directoryExecutor: executor),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('OU=Rooms,DC=example,DC=edu'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('adIncludeSubOusSwitch')));
+    await tester.enterText(
+      find.byKey(const Key('adNameFilterField')),
+      'RM101-*',
+    );
+    await tester.pump();
+    await tester.ensureVisible(
+      find.byKey(const Key('previewDirectoryTargetsButton')),
+    );
+    await tester.tap(find.byKey(const Key('previewDirectoryTargetsButton')));
+    await tester.pumpAndSettle();
+
+    final call = executor.calls.single;
+    expect(call.join(' '), contains('QueryActiveDirectory.ps1'));
+    expect(
+      call,
+      containsAllInOrder([
+        '-SearchBase',
+        'OU=Rooms,DC=example,DC=edu',
+        '-NameFilter',
+        'RM101-*',
+      ]),
+    );
+    expect(call, isNot(contains('-Recurse')));
+    expect(find.text('Preview: 2 PCs, 1 disabled skipped'), findsOneWidget);
+    expect(find.text('RM101-01\nRM101-02'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('copyDirectoryTargetsButton')));
+    await tester.pumpAndSettle();
+    final editor = tester.widget<TextField>(
+      find.byKey(const Key('targetsFileEditor')),
+    );
+    expect(editor.controller?.text, contains('RM101-01\nRM101-02'));
+
+    await tester.pump(const Duration(seconds: 2));
+    final saved = store.value!;
+    expect(saved['target_source'], 'file');
+    expect((saved['ad_target_query'] as Map)['include_sub_ous'], isFalse);
+    expect((saved['ad_target_query'] as Map)['name_filter'], 'RM101-*');
+  });
+
+  testWidgets('shows the AD query error in the preview', (tester) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final executor = FakeDirectoryExecutor(
+      computers: {'ok': false, 'error': 'There is no such object.'},
+    );
+
+    await tester.pumpWidget(
+      testApp(
+        settingsStore: MemorySettingsStore({
+          'target_source': 'activeDirectory',
+          'ad_target_query': {'search_base': 'OU=Gone,DC=example,DC=edu'},
+        }),
+        directoryExecutor: executor,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const Key('previewDirectoryTargetsButton')),
+    );
+    await tester.tap(find.byKey(const Key('previewDirectoryTargetsButton')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Error: There is no such object.'), findsOneWidget);
+    final copy = tester.widget<OutlinedButton>(
+      find.byKey(const Key('copyDirectoryTargetsButton')),
+    );
+    expect(copy.onPressed, isNull);
+  });
+
+  testWidgets('browses AD OUs and uses the chosen one', (tester) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final executor = FakeDirectoryExecutor();
+
+    await tester.pumpWidget(testApp(directoryExecutor: executor));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('AD OU'));
+    await tester.pumpAndSettle();
+    expect(find.text('No OU chosen'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('browseAdOuButton')));
+    await tester.pumpAndSettle();
+    expect(find.text('Choose an Active Directory OU'), findsOneWidget);
+    expect(find.text('Rooms'), findsOneWidget);
+
+    await tester.tap(
+      find.byKey(const Key('ouChild-OU=Rooms,DC=example,DC=edu')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      executor.calls.last,
+      containsAllInOrder(['-SearchBase', 'OU=Rooms,DC=example,DC=edu']),
+    );
+
+    await tester.tap(find.byKey(const Key('ouUseButton')));
+    await tester.pumpAndSettle();
+    expect(find.text('OU=Rooms,DC=example,DC=edu'), findsOneWidget);
+  });
+
+  testWidgets('hides the Entra ID source until it is enabled', (tester) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final store = MemorySettingsStore({'target_source': 'entraId'});
+
+    await tester.pumpWidget(testApp(settingsStore: store));
+    await tester.pumpAndSettle();
+    expect(find.text('Entra ID (Beta)'), findsNothing);
+    expect(find.byKey(const Key('targetsFileEditor')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('settingsButton')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('entraIdEnabledSwitch')));
+    await tester.tap(find.byKey(const Key('entraIdEnabledSwitch')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Entra ID (Beta)'), findsOneWidget);
+    await tester.tap(find.text('Entra ID (Beta)'));
+    await tester.pumpAndSettle();
+    expect(find.text('No group chosen'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 2));
+    expect(store.value!['entra_id_enabled'], isTrue);
+    expect(store.value!['target_source'], 'entraId');
+  });
+
+  testWidgets('directory target sources fit at 200% text', (tester) async {
+    tester.view.physicalSize = const Size(1400, 1100);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final executor = FakeDirectoryExecutor();
+
+    await tester.pumpWidget(
+      testApp(
+        settingsStore: MemorySettingsStore({
+          'target_source': 'activeDirectory',
+          'entra_id_enabled': true,
+          'ad_target_query': {'search_base': 'OU=Rooms,DC=example,DC=edu'},
+        }),
+        directoryExecutor: executor,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('adNameFilterField')), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('browseAdOuButton')));
+    await tester.tap(find.byKey(const Key('browseAdOuButton')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('ouUseButton')), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('Entra ID (Beta)'));
+    await tester.tap(find.text('Entra ID (Beta)'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('chooseEntraGroupButton')));
+    await tester.tap(find.byKey(const Key('chooseEntraGroupButton')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('entraGroupSearch')), findsOneWidget);
   });
 
   test('colors severity words and makes fatal bold', () {

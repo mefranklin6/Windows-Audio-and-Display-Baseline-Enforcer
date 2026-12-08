@@ -33,6 +33,17 @@ Use the included Windows App on your admin workstation to deploy and scan this p
 
 ![image of home screen](/images/app_image.png)
 
+#### Choosing Targets
+
+Pick the PCs to deploy to, scan, or uninstall from any of these sources:
+
+- A targets file, with one hostname per line
+- A list typed directly into the app
+- An Active Directory OU, read again each time you run an operation, so new PCs are picked up automatically. Optionally include sub-OUs, skip disabled computers, and filter by name (e.g. `RM101-*`). No RSAT needed; the app reads AD with your Windows sign-in.
+- Beta: Device members of a Microsoft Entra ID group. Turn this on in Settings. Requires the `Microsoft.Graph.Authentication` PowerShell module on the admin workstation.
+
+Use "Preview" to see which PCs a directory source returns, and "Copy to targets file" to save them as a regular targets file.
+
 #### Optional Wallpaper Designer
 
 ![image of wallpaper designer](/images/wallpaper_designer.png)
@@ -118,7 +129,7 @@ Late 2026 update: Wow, AI has gotten to be very good now. We were having issues 
 
 ## Data and Privacy
 
-This is a privacy-first project. No telemetry data is collected from usage of this system. The app uses internet access only to check for and download an update on launch and when requested. Internet access is required on target computers only during install as they install cmdlets from Github sources that are controlled by the author of this project.
+This is a privacy-first project. No telemetry data is collected from usage of this system. The app uses internet access only to check for and download an update on launch and when requested. The one exception is the optional, off-by-default Beta Entra ID target source: when you turn it on and use it, the app reads group and device names from Microsoft Graph with read-only permissions. Internet access is required on target computers only during install as they install cmdlets from Github sources that are controlled by the author of this project.
 
 ## Security
 
@@ -132,6 +143,14 @@ The app and system do not grant the user or system any additional rights or capa
 The optional Wallpaper Designer installs a rendering script that can gather information about PC's its' deployed to, including the currently logged-in user, environmental variables, and registry values. This information is gathered only when an admin has used the designer to display these values on the wallpaper. This is the same workflow as Microsoft's own SysInternals BGInfo, which has been used for decades. Displaying the currently logged-in user is actually a requirement set by Chico's Information Security department to ensure users will log out anyone who forgot to do so.
 
 ## Release Changelog
+
+### v3.8.0
+
+8 December 2026
+
+- New feature: Active Directory OU target source. Browse to an OU, optionally include sub-OUs, skip disabled computers, and filter by name. The OU is read again for every deployment, scan, uninstall, backup, and restore.
+- New feature (Beta): Entra ID group target source, enabled in Settings. Untested against a live tenant.
+- Preview the PCs a directory source returns, and copy them into the targets file
 
 ### v3.7.1
 

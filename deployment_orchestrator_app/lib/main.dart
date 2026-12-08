@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'app_settings.dart';
 import 'audio_configuration.dart';
 import 'configuration_backup.dart';
+import 'directory_pickers.dart';
 import 'display_configuration.dart';
 import 'log_buffer.dart';
 import 'log_formatting.dart';
@@ -16,6 +17,7 @@ import 'log_management.dart';
 import 'monitoring_report_export.dart';
 import 'native_orchestrator.dart';
 import 'pinned_modules.dart';
+import 'target_directory.dart';
 import 'update_checker.dart';
 import 'wallpaper_designer.dart';
 import 'wallpaper_overlay.dart';
@@ -325,6 +327,7 @@ class DeploymentOrchestratorApp extends StatefulWidget {
     this.settingsStore,
     this.logSummaryReader,
     this.logCleaner,
+    this.directoryExecutor,
     super.key,
   });
 
@@ -341,6 +344,9 @@ class DeploymentOrchestratorApp extends StatefulWidget {
   final SettingsStore? settingsStore;
   final LogSummaryReader? logSummaryReader;
   final LogCleaner? logCleaner;
+
+  /// Runs the Active Directory and Entra ID lookups; tests replace it.
+  final CommandExecutor? directoryExecutor;
 
   @override
   State<DeploymentOrchestratorApp> createState() =>
@@ -406,6 +412,7 @@ class _DeploymentOrchestratorAppState extends State<DeploymentOrchestratorApp> {
               logSummaryReader:
                   widget.logSummaryReader ?? readLogStorageSummary,
               logCleaner: widget.logCleaner ?? clearLogFiles,
+              directoryExecutor: widget.directoryExecutor,
               onSettingsChanged: _saveSettings,
               onToggleTheme: () => setState(() => _darkMode = !_darkMode),
             )
@@ -418,7 +425,7 @@ class _DeploymentOrchestratorAppState extends State<DeploymentOrchestratorApp> {
 /// very high values can exhaust memory on the admin PC.
 const int maxWorkerLimit = 64;
 
-enum TargetSource { file, direct }
+enum TargetSource { file, direct, activeDirectory, entraId }
 
 enum PcProgress { queued, running, complete, offline, warning, error, fatal }
 
@@ -1072,6 +1079,7 @@ class DeploymentPage extends StatefulWidget {
     required this.initialSettings,
     required this.logSummaryReader,
     required this.logCleaner,
+    this.directoryExecutor,
     required this.onSettingsChanged,
     required this.onToggleTheme,
     super.key,
@@ -1091,6 +1099,7 @@ class DeploymentPage extends StatefulWidget {
   final Map<String, dynamic>? initialSettings;
   final LogSummaryReader logSummaryReader;
   final LogCleaner logCleaner;
+  final CommandExecutor? directoryExecutor;
   final Future<void> Function(Map<String, dynamic>) onSettingsChanged;
   final VoidCallback onToggleTheme;
 
@@ -1120,10 +1129,20 @@ class _DeploymentPageState extends State<DeploymentPage> {
   );
   final TextEditingController _logRetentionAmountController =
       TextEditingController(text: '30');
+  final TextEditingController _adNameFilterController = TextEditingController();
   final ScrollController _pageScrollController = ScrollController();
   final ScrollController _outputScrollController = ScrollController();
 
   TargetSource _targetSource = TargetSource.file;
+  ActiveDirectoryTargetQuery _adQuery = const ActiveDirectoryTargetQuery();
+  EntraTargetGroup? _entraGroup;
+  bool _entraIdEnabled = false;
+  late final CommandExecutor _directoryExecutor =
+      widget.directoryExecutor ?? ProcessCommandExecutor();
+  bool _isQueryingDirectory = false;
+  DirectoryQueryResult? _directoryPreview;
+  TargetSource? _directoryPreviewSource;
+  String? _targetSourceNote;
   bool _audioRecall = true;
   bool _displayRecall = true;
   bool _bgInfoInstall = false;
@@ -1188,7 +1207,8 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _isMonitoring ||
       _isUninstalling ||
       _isBackingUp ||
-      _isRestoring;
+      _isRestoring ||
+      _isQueryingDirectory;
 
   @override
   void initState() {
@@ -1241,9 +1261,19 @@ class _DeploymentPageState extends State<DeploymentPage> {
         int.parse(savedRetentionAmount) > 0) {
       _logRetentionAmountController.text = savedRetentionAmount;
     }
-    _targetSource = settings?['target_source'] == TargetSource.direct.name
-        ? TargetSource.direct
-        : TargetSource.file;
+    _adQuery = ActiveDirectoryTargetQuery.fromJson(
+      settings?['ad_target_query'],
+    );
+    _adNameFilterController.text = _adQuery.nameFilter;
+    _entraGroup = EntraTargetGroup.fromJson(settings?['entra_target_group']);
+    _entraIdEnabled = settings?['entra_id_enabled'] as bool? ?? false;
+    _targetSource = TargetSource.values.firstWhere(
+      (source) => source.name == settings?['target_source'],
+      orElse: () => TargetSource.file,
+    );
+    if (_targetSource == TargetSource.entraId && !_entraIdEnabled) {
+      _targetSource = TargetSource.file;
+    }
     _audioRecall = settings?['audio_recall'] as bool? ?? true;
     _displayRecall = settings?['display_recall'] as bool? ?? true;
     _addDesktopShortcuts = settings?['desktop_shortcuts'] as bool? ?? true;
@@ -1308,6 +1338,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     _monitoringDeviceSearchController.dispose();
     _workersController.dispose();
     _logRetentionAmountController.dispose();
+    _adNameFilterController.dispose();
     _pageScrollController.dispose();
     _outputScrollController.dispose();
     super.dispose();
@@ -1320,6 +1351,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
       'target_source': _targetSource.name,
       'targets_file': _targetsFilePathController.text.trim(),
       'direct_targets': _targetsController.text,
+      'ad_target_query': _currentAdQuery.toJson(),
+      if (_entraGroup != null) 'entra_target_group': _entraGroup!.toJson(),
+      'entra_id_enabled': _entraIdEnabled,
       'audio_recall': _audioRecall,
       'display_recall': _displayRecall,
       'bginfo_install': _bgInfoInstall,
@@ -1746,16 +1780,171 @@ class _DeploymentPageState extends State<DeploymentPage> {
     return true;
   }
 
-  Future<List<String>?> _selectedOperationTargets() async {
-    final directTargets = _directTargets();
-    if (_targetSource == TargetSource.direct) {
-      if (directTargets.isEmpty) {
-        _showActionNeededMessage('Enter at least one target PC.');
-        return null;
-      }
-      return directTargets;
+  /// Resolves the targets for an operation from the selected source. Live
+  /// sources (AD OU, Entra ID) are queried again every time. Returns null,
+  /// after telling the user why, when there is nothing to run against.
+  Future<List<String>?> _resolveOperationTargets() async {
+    _targetSourceNote = null;
+    switch (_targetSource) {
+      case TargetSource.direct:
+        final directTargets = _directTargets();
+        if (directTargets.isEmpty) {
+          _showActionNeededMessage('Enter at least one target PC.');
+          return null;
+        }
+        return directTargets;
+      case TargetSource.file:
+        return _loadValidatedTargets();
+      case TargetSource.activeDirectory:
+      case TargetSource.entraId:
+        final source = _targetSource;
+        final result = await _queryDirectoryTargets(source);
+        if (result == null || !mounted) return null;
+        if (!result.ok) {
+          _showErrorMessage(result.error!);
+          return null;
+        }
+        if (result.targets.isEmpty) {
+          _showActionNeededMessage(
+            '${_directorySourceLabel(source)} returned no usable computers '
+            '(${result.summary()}).',
+          );
+          return null;
+        }
+        _targetSourceNote =
+            'INFO: Targets from ${_directorySourceLabel(source)}: '
+            '${result.summary()}';
+        return result.targets;
     }
-    return _loadValidatedTargets();
+  }
+
+  /// Writes the note about where live targets came from into the current
+  /// run's log. Call after the run has cleared the log.
+  void _logTargetSourceNote() {
+    final note = _targetSourceNote;
+    _targetSourceNote = null;
+    if (note != null) _appendOutput(note, updateProgress: false);
+  }
+
+  String _directorySourceLabel(TargetSource source) {
+    return source == TargetSource.entraId
+        ? 'Entra ID group ${_entraGroup?.name ?? ''}'.trim()
+        : 'AD OU ${_currentAdQuery.describe()}'.trim();
+  }
+
+  ActiveDirectoryTargetQuery get _currentAdQuery =>
+      _adQuery.copyWith(nameFilter: _adNameFilterController.text.trim());
+
+  /// Queries the AD OU or Entra ID group and keeps the result as the preview.
+  /// Returns null when the source isn't set up yet (the user is told why).
+  Future<DirectoryQueryResult?> _queryDirectoryTargets(
+    TargetSource source,
+  ) async {
+    final root = _projectRootController.text.trim();
+    final isEntra = source == TargetSource.entraId;
+    final script = isEntra ? 'QueryEntraId.ps1' : 'QueryActiveDirectory.ps1';
+    if (!File(_join(root, 'utility_scripts\\$script')).existsSync()) {
+      _showErrorMessage('utility_scripts\\$script was not found.');
+      return null;
+    }
+    final query = _currentAdQuery;
+    final group = _entraGroup;
+    if (isEntra && group == null) {
+      _showActionNeededMessage('Choose an Entra ID group first.');
+      return null;
+    }
+    if (!isEntra && query.searchBase.trim().isEmpty) {
+      _showActionNeededMessage('Choose an Active Directory OU first.');
+      return null;
+    }
+    setState(() {
+      _isQueryingDirectory = true;
+      _lastActionStatus = isEntra
+          ? 'Querying Entra ID…'
+          : 'Querying Active Directory…';
+    });
+    try {
+      final result = isEntra
+          ? await EntraIdClient(
+              executor: _directoryExecutor,
+              projectRoot: root,
+            ).queryDevices(group!)
+          : await ActiveDirectoryClient(
+              executor: _directoryExecutor,
+              projectRoot: root,
+            ).queryComputers(query);
+      if (mounted) {
+        setState(() {
+          _directoryPreview = result;
+          _directoryPreviewSource = source;
+          _lastActionStatus = result.ok
+              ? '${_directorySourceLabel(source)}: ${result.summary()}'
+              : 'Directory query failed: ${result.error}';
+        });
+      }
+      return result;
+    } finally {
+      if (mounted) setState(() => _isQueryingDirectory = false);
+    }
+  }
+
+  Future<void> _previewDirectoryTargets() async {
+    if (_controlsLocked) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    await _queryDirectoryTargets(_targetSource);
+  }
+
+  /// Copies the previewed directory targets into the targets file editor. The
+  /// file is not written until the user presses Save.
+  void _copyDirectoryPreviewToFile() {
+    final preview = _directoryPreview;
+    if (preview == null || !preview.ok || preview.targets.isEmpty) return;
+    final label = _directorySourceLabel(
+      _directoryPreviewSource ?? _targetSource,
+    );
+    setState(() {
+      _targetsFileController.text =
+          '# From $label\n${preview.targets.join('\n')}\n';
+      _targetSource = TargetSource.file;
+    });
+    _scheduleSettingsSave();
+    _showSuccessMessage(
+      'Copied ${preview.targets.length} PC(s) into the targets file editor. '
+      'Press Save to write the file.',
+    );
+  }
+
+  Future<void> _browseActiveDirectoryOu() async {
+    final dn = await showOuBrowser(
+      context,
+      client: ActiveDirectoryClient(
+        executor: _directoryExecutor,
+        projectRoot: _projectRootController.text.trim(),
+      ),
+      initialDn: _adQuery.searchBase,
+    );
+    if (dn == null || !mounted) return;
+    setState(() {
+      _adQuery = _adQuery.copyWith(searchBase: dn);
+      _directoryPreview = null;
+    });
+    _scheduleSettingsSave();
+  }
+
+  Future<void> _chooseEntraGroup() async {
+    final group = await showEntraGroupPicker(
+      context,
+      client: EntraIdClient(
+        executor: _directoryExecutor,
+        projectRoot: _projectRootController.text.trim(),
+      ),
+    );
+    if (group == null || !mounted) return;
+    setState(() {
+      _entraGroup = group;
+      _directoryPreview = null;
+    });
+    _scheduleSettingsSave();
   }
 
   Future<void> _runConfigurationWorkers(
@@ -1791,7 +1980,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
       );
       return;
     }
-    final targets = targetsOverride ?? await _selectedOperationTargets();
+    final targets = targetsOverride ?? await _resolveOperationTargets();
     if (targets == null || targets.isEmpty || !mounted) return;
     if (_backupFolderController.text.trim().isEmpty &&
         !await _selectBackupFolder()) {
@@ -2035,7 +2224,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
       _showActionNeededMessage('Wait for the current operation to finish.');
       return;
     }
-    final targets = targetsOverride ?? await _selectedOperationTargets();
+    final targets = targetsOverride ?? await _resolveOperationTargets();
     if (targets == null || targets.isEmpty || !mounted) return;
     await _restoreTargets(targets, onlyMissing: false, useLatest: false);
   }
@@ -3454,7 +3643,6 @@ class _DeploymentPageState extends State<DeploymentPage> {
     FocusManager.instance.primaryFocus?.unfocus();
     final root = _projectRootController.text.trim();
     final workers = int.tryParse(_workersController.text.trim());
-    final directTargets = _directTargets();
 
     if (!Directory(_join(root, 'installer_scripts')).existsSync()) {
       _showErrorMessage('The installer_scripts folder was not found.');
@@ -3480,23 +3668,10 @@ class _DeploymentPageState extends State<DeploymentPage> {
       }
       if (!await _validateCurrentWallpaperOverlayFolder()) return null;
     }
-    if (targetsOverride == null &&
-        _targetSource == TargetSource.direct &&
-        directTargets.isEmpty) {
-      _showActionNeededMessage('Enter at least one target PC.');
-      return null;
-    }
 
-    List<String> deploymentTargets;
-    if (targetsOverride != null) {
-      deploymentTargets = targetsOverride;
-    } else if (_targetSource == TargetSource.direct) {
-      deploymentTargets = directTargets;
-    } else {
-      final fileTargets = await _loadValidatedTargets();
-      if (fileTargets == null) return null;
-      deploymentTargets = fileTargets;
-    }
+    final deploymentTargets =
+        targetsOverride ?? await _resolveOperationTargets();
+    if (deploymentTargets == null || !mounted) return null;
     if (deploymentTargets.isEmpty) {
       _showActionNeededMessage('No target PCs were provided.');
       return null;
@@ -3521,6 +3696,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     // current run so it doesn't grow for the life of the app.
     _log.clear();
     _log.publish();
+    _logTargetSourceNote();
 
     final orchestrator = NativeOrchestrator(
       projectRoot: root,
@@ -3737,7 +3913,6 @@ class _DeploymentPageState extends State<DeploymentPage> {
     FocusManager.instance.primaryFocus?.unfocus();
     final root = _projectRootController.text.trim();
     final workers = int.tryParse(_workersController.text.trim());
-    final directTargets = _directTargets();
 
     if (!File(_join(root, 'utility_scripts\\MonitorTarget.ps1')).existsSync()) {
       _showErrorMessage('utility_scripts\\MonitorTarget.ps1 was not found.');
@@ -3749,23 +3924,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
       );
       return;
     }
-    if (targetsOverride == null &&
-        _targetSource == TargetSource.direct &&
-        directTargets.isEmpty) {
-      _showActionNeededMessage('Enter at least one target PC.');
-      return;
-    }
 
-    final List<String> targets;
-    if (targetsOverride != null) {
-      targets = targetsOverride;
-    } else if (_targetSource == TargetSource.direct) {
-      targets = directTargets;
-    } else {
-      final fileTargets = await _loadValidatedTargets();
-      if (fileTargets == null) return;
-      targets = fileTargets;
-    }
+    final targets = targetsOverride ?? await _resolveOperationTargets();
+    if (targets == null || !mounted) return;
     if (targets.isEmpty) {
       _showActionNeededMessage('No target PCs were provided.');
       return;
@@ -3912,7 +4073,6 @@ class _DeploymentPageState extends State<DeploymentPage> {
     FocusManager.instance.primaryFocus?.unfocus();
     final root = _projectRootController.text.trim();
     final workers = int.tryParse(_workersController.text.trim());
-    final directTargets = _directTargets();
 
     if (!File(_join(root, 'utility_scripts\\uninstall.ps1')).existsSync()) {
       _showErrorMessage('utility_scripts\\uninstall.ps1 was not found.');
@@ -3924,23 +4084,9 @@ class _DeploymentPageState extends State<DeploymentPage> {
       );
       return;
     }
-    if (targetsOverride == null &&
-        _targetSource == TargetSource.direct &&
-        directTargets.isEmpty) {
-      _showActionNeededMessage('Enter at least one target PC.');
-      return;
-    }
 
-    final List<String> targets;
-    if (targetsOverride != null) {
-      targets = targetsOverride;
-    } else if (_targetSource == TargetSource.direct) {
-      targets = directTargets;
-    } else {
-      final fileTargets = await _loadValidatedTargets();
-      if (fileTargets == null) return;
-      targets = fileTargets;
-    }
+    final targets = targetsOverride ?? await _resolveOperationTargets();
+    if (targets == null || !mounted) return;
     if (targets.isEmpty) {
       _showActionNeededMessage('No target PCs were provided.');
       return;
@@ -3954,6 +4100,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
     });
     _log.clear();
     _log.publish();
+    _logTargetSourceNote();
     final orchestrator = NativeOrchestrator(
       projectRoot: root,
       historyRoot: _deploymentHistoryRoot,
@@ -6388,6 +6535,35 @@ class _DeploymentPageState extends State<DeploymentPage> {
             const SizedBox(height: 20),
             const Divider(),
             const SizedBox(height: 12),
+            Text('Beta', style: Theme.of(context).textTheme.titleMedium),
+            SwitchListTile(
+              key: const Key('entraIdEnabledSwitch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Entra ID target source'),
+              subtitle: const Text(
+                'Adds an “Entra ID (Beta)” target source that reads device '
+                'members of an Entra ID group from Microsoft Graph. Requires '
+                'the Microsoft.Graph.Authentication PowerShell module, which '
+                'the app does not install. While enabled and in use, this is '
+                'the only connection the app makes besides update checks.',
+              ),
+              value: _entraIdEnabled,
+              onChanged: _controlsLocked
+                  ? null
+                  : (value) {
+                      setState(() {
+                        _entraIdEnabled = value;
+                        if (!value && _targetSource == TargetSource.entraId) {
+                          _targetSource = TargetSource.file;
+                        }
+                      });
+                      setSettingsDialogState?.call(() {});
+                      _scheduleSettingsSave();
+                    },
+            ),
+            const SizedBox(height: 12),
+            const Divider(),
+            const SizedBox(height: 12),
             Text(
               'Log retention',
               style: Theme.of(context).textTheme.titleMedium,
@@ -6466,28 +6642,7 @@ class _DeploymentPageState extends State<DeploymentPage> {
               description: 'Choose the endpoints for both operations.',
             ),
             const SizedBox(height: 20),
-            SegmentedButton<TargetSource>(
-              key: const Key('targetSourceSelector'),
-              segments: const [
-                ButtonSegment(
-                  value: TargetSource.file,
-                  icon: Icon(Icons.description_outlined),
-                  label: Text('From file'),
-                ),
-                ButtonSegment(
-                  value: TargetSource.direct,
-                  icon: Icon(Icons.edit_outlined),
-                  label: Text('Enter directly'),
-                ),
-              ],
-              selected: {_targetSource},
-              onSelectionChanged: _controlsLocked
-                  ? null
-                  : (selection) {
-                      setState(() => _targetSource = selection.first);
-                      _scheduleSettingsSave();
-                    },
-            ),
+            _buildTargetSourceSelector(),
             const SizedBox(height: 12),
             if (_targetSource == TargetSource.file)
               Column(
@@ -6567,6 +6722,10 @@ class _DeploymentPageState extends State<DeploymentPage> {
                   ),
                 ],
               )
+            else if (_targetSource == TargetSource.activeDirectory)
+              _buildActiveDirectorySourcePanel()
+            else if (_targetSource == TargetSource.entraId)
+              _buildEntraSourcePanel()
             else
               TextField(
                 key: const Key('directTargetsField'),
@@ -6586,6 +6745,308 @@ class _DeploymentPageState extends State<DeploymentPage> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildTargetSourceSelector() {
+    final segments = <ButtonSegment<TargetSource>>[
+      const ButtonSegment(
+        value: TargetSource.file,
+        icon: Icon(Icons.description_outlined),
+        label: Text('From file'),
+      ),
+      const ButtonSegment(
+        value: TargetSource.direct,
+        icon: Icon(Icons.edit_outlined),
+        label: Text('Enter directly'),
+      ),
+      const ButtonSegment(
+        value: TargetSource.activeDirectory,
+        icon: Icon(Icons.account_tree_outlined),
+        label: Text('AD OU'),
+      ),
+      if (_entraIdEnabled)
+        const ButtonSegment(
+          value: TargetSource.entraId,
+          icon: Icon(Icons.cloud_outlined),
+          label: Text('Entra ID (Beta)'),
+        ),
+    ];
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Stack the segments when they would not fit side by side, such as
+        // in a narrow window or with large text.
+        final needed =
+            segments.length * 160 * MediaQuery.textScalerOf(context).scale(1);
+        return SegmentedButton<TargetSource>(
+          key: const Key('targetSourceSelector'),
+          direction: constraints.maxWidth >= needed
+              ? Axis.horizontal
+              : Axis.vertical,
+          segments: segments,
+          selected: {_targetSource},
+          onSelectionChanged: _controlsLocked
+              ? null
+              : (selection) {
+                  setState(() => _targetSource = selection.first);
+                  _scheduleSettingsSave();
+                },
+        );
+      },
+    );
+  }
+
+  Widget _buildSourceSummaryRow({
+    required IconData icon,
+    required String text,
+    required Key textKey,
+    required Widget action,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        children: [
+          ExcludeSemantics(child: Icon(icon)),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Tooltip(
+              message: text,
+              child: Text(
+                text,
+                key: textKey,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          action,
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActiveDirectorySourcePanel() {
+    final locked = _controlsLocked;
+    final searchBase = _adQuery.searchBase;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSourceSummaryRow(
+          icon: Icons.account_tree_outlined,
+          text: searchBase.isEmpty ? 'No OU chosen' : searchBase,
+          textKey: const Key('selectedAdOu'),
+          action: OutlinedButton.icon(
+            key: const Key('browseAdOuButton'),
+            onPressed: locked ? null : _browseActiveDirectoryOu,
+            icon: const Icon(Icons.folder_open_outlined),
+            label: const Text('Browse…'),
+          ),
+        ),
+        const SizedBox(height: 4),
+        SwitchListTile(
+          key: const Key('adIncludeSubOusSwitch'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Include sub-OUs'),
+          value: _adQuery.includeSubOus,
+          onChanged: locked
+              ? null
+              : (value) {
+                  setState(() {
+                    _adQuery = _adQuery.copyWith(includeSubOus: value);
+                    _directoryPreview = null;
+                  });
+                  _scheduleSettingsSave();
+                },
+        ),
+        SwitchListTile(
+          key: const Key('adSkipDisabledSwitch'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Skip disabled computers'),
+          value: _adQuery.skipDisabled,
+          onChanged: locked
+              ? null
+              : (value) {
+                  setState(() {
+                    _adQuery = _adQuery.copyWith(skipDisabled: value);
+                    _directoryPreview = null;
+                  });
+                  _scheduleSettingsSave();
+                },
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          key: const Key('adNameFilterField'),
+          controller: _adNameFilterController,
+          enabled: !locked,
+          onChanged: (_) {
+            if (_directoryPreview != null) {
+              setState(() => _directoryPreview = null);
+            }
+            _scheduleSettingsSave();
+          },
+          decoration: const InputDecoration(
+            labelText: 'Name filter (optional)',
+            hintText: 'RM101-*',
+            helperText: 'Use * as a wildcard. Leave empty for all computers.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          'The OU is read again each time you deploy, scan, uninstall, back '
+          'up, or restore, using your Windows sign-in.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 12),
+        _buildDirectoryPreview(),
+      ],
+    );
+  }
+
+  Widget _buildEntraSourcePanel() {
+    final group = _entraGroup;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSourceSummaryRow(
+          icon: Icons.groups_outlined,
+          text: group == null ? 'No group chosen' : group.name,
+          textKey: const Key('selectedEntraGroup'),
+          action: OutlinedButton.icon(
+            key: const Key('chooseEntraGroupButton'),
+            onPressed: _controlsLocked ? null : _chooseEntraGroup,
+            icon: const Icon(Icons.search),
+            label: const Text('Choose group…'),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          'Beta. Device members of the group, including nested groups, are '
+          'read from Microsoft Entra ID each time you run an operation. '
+          'Devices must resolve by name and be reachable over WinRM and the '
+          'admin share from this PC.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 12),
+        _buildDirectoryPreview(),
+      ],
+    );
+  }
+
+  Widget _buildDirectoryPreview() {
+    final theme = Theme.of(context);
+    final preview = _directoryPreviewSource == _targetSource
+        ? _directoryPreview
+        : null;
+    final String summary;
+    if (_isQueryingDirectory) {
+      summary = _targetSource == TargetSource.entraId
+          ? 'Querying Entra ID… A Microsoft sign-in window may open.'
+          : 'Querying Active Directory…';
+    } else if (preview == null) {
+      summary = 'Preview to see which PCs will be targeted.';
+    } else if (!preview.ok) {
+      summary = 'Error: ${preview.error}';
+    } else {
+      summary = 'Preview: ${preview.summary()}';
+    }
+    final canCopy =
+        !_controlsLocked &&
+        preview != null &&
+        preview.ok &&
+        preview.targets.isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          container: true,
+          liveRegion: true,
+          label: summary,
+          child: ExcludeSemantics(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_isQueryingDirectory)
+                  const Padding(
+                    padding: EdgeInsets.only(right: 10, top: 2),
+                    child: SizedBox.square(
+                      dimension: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  )
+                else if (preview != null && !preview.ok)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 10),
+                    child: Icon(
+                      Icons.error_outline,
+                      size: 20,
+                      color: theme.colorScheme.error,
+                    ),
+                  ),
+                Expanded(
+                  child: SelectableText(
+                    summary,
+                    key: const Key('directoryPreviewSummary'),
+                    style: preview != null && !preview.ok
+                        ? TextStyle(color: theme.colorScheme.error)
+                        : null,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (preview != null && preview.ok && preview.targets.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            constraints: const BoxConstraints(maxHeight: 180),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              border: Border.all(color: theme.dividerColor),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: SingleChildScrollView(
+              child: SelectableText(
+                preview.targets.join('\n'),
+                key: const Key('directoryPreviewList'),
+              ),
+            ),
+          ),
+        ],
+        if (preview != null && preview.invalidNames.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            'Skipped names that are not valid hostnames: '
+            '${preview.invalidNames.join(', ')}',
+            style: theme.textTheme.bodySmall,
+          ),
+        ],
+        const SizedBox(height: 12),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              key: const Key('copyDirectoryTargetsButton'),
+              onPressed: canCopy ? _copyDirectoryPreviewToFile : null,
+              icon: const Icon(Icons.content_copy_outlined),
+              label: const Text('Copy to targets file'),
+            ),
+            FilledButton.icon(
+              key: const Key('previewDirectoryTargetsButton'),
+              onPressed: _controlsLocked ? null : _previewDirectoryTargets,
+              icon: const Icon(Icons.visibility_outlined),
+              label: const Text('Preview'),
+            ),
+          ],
+        ),
+      ],
     );
   }
 

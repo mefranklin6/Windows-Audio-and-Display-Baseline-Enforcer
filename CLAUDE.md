@@ -53,6 +53,7 @@ Releases: pushing a tag `vMAJOR.MINOR.PATCH` triggers `.github/workflows/build-w
 - **Installer script calling convention:** `<script> <PC> false [bgInfoFolder | wallpaperOverlayFolder]`. The second positional argument is the string `"true"`/`"false"` for `$standalone`, a holdover from the old Python orchestrator. When it is `"false"`, the orchestrator has already done the ping.
 - **Script output protocol:** the orchestrator parses each stdout/stderr line for a leading `DEBUG|INFO|WARNING|WARN|ERROR|FATAL|CRITICAL` prefix, optionally followed by `:` or `-`. These lines drive per-script and per-PC severity in the UI. Unprefixed stderr lines count as ERROR, and a non-zero exit code is an error. Scripts should emit `Write-Output "INFO: ..."` / `"WARNING: ..."` / `"ERROR: ..."`.
 - **Monitoring:** `utility_scripts/MonitorTarget.ps1 -ComputerName <pc>` must print a single compressed JSON object as its **last stdout line**. Dart decodes it and adds local deployment, backup and uninstall records from `historyRoot`.
+- **Target sources** (`enum TargetSource` in `main.dart`): file, direct entry, Active Directory OU, and Beta Entra ID group (hidden unless `entra_id_enabled` is set in Settings). Every operation gets its targets from `_resolveOperationTargets()`; `targetsOverride` (redeploy/rescan selected) bypasses it. The directory sources are live: they are queried again on every operation. `lib/target_directory.dart` runs `utility_scripts/QueryActiveDirectory.ps1` (ADSI, no RSAT) and `utility_scripts/QueryEntraId.ps1` (the Microsoft.Graph.Authentication module, never installed by the app). Both scripts are read-only and print one JSON object with an `ok` field on their last stdout line. Returned names are filtered by the same hostname rules as target files. The pickers are in `lib/directory_pickers.dart`. Widget tests inject `directoryExecutor`.
 - Audio/display config viewing, editing and backup/restore (`audio_configuration.dart`, `display_configuration.dart`, `configuration_backup.dart`) read and write target files directly over the admin share `\\<pc>\C$\ProgramData\CTS`, not over WinRM.
 
 ### PowerShell side
@@ -74,5 +75,5 @@ Releases: pushing a tag `vMAJOR.MINOR.PATCH` triggers `.github/workflows/build-w
 
 ## Project constraints
 
-- No telemetry or tracking, ever. The app goes online only to check for and download updates. Targets go online only during install, to fetch the pinned modules.
+- No telemetry or tracking, ever. The app goes online only to check for and download updates, and to reach Microsoft Graph when the user has turned on the off-by-default Beta Entra ID target source and is using it. Targets go online only during install, to fetch the pinned modules.
 - Target files are UTF-8 with one hostname per line. Blank lines and lines starting with `#` are ignored.
